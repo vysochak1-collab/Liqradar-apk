@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -37,16 +38,26 @@ class MainActivity : AppCompatActivity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = true
             cacheMode = WebSettings.LOAD_DEFAULT
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            allowFileAccess = true
+            allowContentAccess = true
+            allowUniversalAccessFromFileURLs = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
         }
         webView.webViewClient = WebViewClient()
+        webView.webChromeClient = WebChromeClient()
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
-        webView.loadUrl("file:///android_asset/liqradar_v31.html")
+        webView.loadUrl("file:///android_asset/liqradar_v30.html")
     }
 
     inner class AndroidBridge {
         @JavascriptInterface
-        fun getStatusJson(): String = prefs.lastStatusJson
+        fun getStatusJson(): String = PrefsStore.cachedStatusJson
 
         @JavascriptInterface
         fun saveTelegram(token: String, chatId: String) {

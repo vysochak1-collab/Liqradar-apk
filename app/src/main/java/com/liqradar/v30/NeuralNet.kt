@@ -15,8 +15,8 @@ data class TradeMemory(
 /**
  * Потужна глибока нейромережа (Deep MLP: 16 -> 32 -> 16 -> 8 -> 1)
  * - Оптимізатор Adam (Adaptive Moment Estimation)
- * - Постійна пам'ять на 800 угод (Experience Replay Buffer) із збереженням на диск
- * - Навчання на помилках (TP/SL) + L2-регуляризація + Gradient Clipping
+ * - Постійна пам'ять на 800 угод (Experience Replay Buffer)
+ * - Потокобезпечна (@Synchronized) для паралельної роботи без зависань
  */
 class NeuralNet(
     val inputSize: Int = 16,
@@ -33,7 +33,6 @@ class NeuralNet(
     private var w4 = DoubleArray(h3Size)
     private var b4 = 0.0
 
-    // Adam moments
     private var mw1 = Array(inputSize) { DoubleArray(h1Size) }
     private var vw1 = Array(inputSize) { DoubleArray(h1Size) }
     private var mb1 = DoubleArray(h1Size)
@@ -56,18 +55,18 @@ class NeuralNet(
 
     private var adamStep: Int = 0
 
-    // Пам'ять на 800 останніх угод (Experience Replay)
+    // Пам'ять на 800 останніх угод
     private val maxMemorySize = 800
     private val replayBuffer = ArrayDeque<TradeMemory>(maxMemorySize + 10)
     private val rnd = Random(2026)
 
-    var totalCandlesAnalyzed: Int = 0
-    var totalSamplesTrained: Int = 0
+    @Volatile var totalCandlesAnalyzed: Int = 0
+    @Volatile var totalSamplesTrained: Int = 0
         private set
-    var pretrainCompleted: Boolean = false
-    var wins: Int = 0
+    @Volatile var pretrainCompleted: Boolean = false
+    @Volatile var wins: Int = 0
         private set
-    var losses: Int = 0
+    @Volatile var losses: Int = 0
         private set
 
     init {
@@ -96,6 +95,7 @@ class NeuralNet(
     private fun dAct(x: Double): Double = if (x > 0.0) 1.0 else 0.02
     private fun sigmoid(x: Double): Double = 1.0 / (1.0 + exp(-x.coerceIn(-20.0, 20.0)))
 
+    @Synchronized
     fun predict(features: DoubleArray): Double {
         if (features.size != inputSize) return 0.5
         val a1 = DoubleArray(h1Size)
@@ -121,10 +121,7 @@ class NeuralNet(
         return sigmoid(z4)
     }
 
-    /**
-     * Навчання на результаті угоди + запис у пам'ять (до 800 угод).
-     * При реальному закритті (countLive = true) робить Experience Replay по пам'яті.
-     */
+    @Synchronized
     fun trainOnOutcome(features: DoubleArray, target: Double, lr: Double = 0.003, countLive: Boolean = true) {
         if (features.size != inputSize) return
 
@@ -138,7 +135,6 @@ class NeuralNet(
 
         if (countLive) {
             if (target >= 0.5) wins++ else losses++
-            // Посилена корекція на реальній помилці/успіху + повторення з пам'яті 800 угод
             stepAdam(features, target, lr * 1.25)
             val replayBatch = minOf(16, replayBuffer.size)
             for (k in 0 until replayBatch) {
@@ -255,9 +251,10 @@ class NeuralNet(
         return if (total == 0) 0.0 else (wins.toDouble() / total.toDouble()) * 100.0
     }
 
+    @Synchronized
     fun serialize(): String {
         val obj = JSONObject()
-        obj.put("ver", 34)
+        obj.put("ver", 35)
         obj.put("candles", totalCandlesAnalyzed)
         obj.put("samples", totalSamplesTrained)
         obj.put("pretrained", pretrainCompleted)
@@ -280,11 +277,12 @@ class NeuralNet(
         return obj.toString()
     }
 
+    @Synchronized
     fun deserialize(jsonStr: String?) {
         if (jsonStr.isNullOrBlank()) return
         try {
             val obj = JSONObject(jsonStr)
-            if (obj.optInt("ver", 0) != 34) { initWeights(); return }
+            if (obj.optInt("ver", 0) != 35) { initWeights(); return }
             totalCandlesAnalyzed = obj.optInt("candles", 0)
             totalSamplesTrained = obj.optInt("samples", 0)
             pretrainCompleted = obj.optBoolean("pretrained", false)
@@ -310,6 +308,7 @@ class NeuralNet(
         }
     }
 
+    @Synchronized
     fun serializeMemory(): String {
         val arr = JSONArray()
         for (m in replayBuffer) {
@@ -321,6 +320,7 @@ class NeuralNet(
         return arr.toString()
     }
 
+    @Synchronized
     fun deserializeMemory(jsonStr: String?) {
         if (jsonStr.isNullOrBlank()) return
         try {

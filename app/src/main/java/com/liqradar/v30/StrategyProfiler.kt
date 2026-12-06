@@ -1,6 +1,7 @@
 package com.liqradar.v30
 
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 enum class StrategyType(val displayName: String) {
     STOP_HUNT("Stop-Hunt Sweep"),
@@ -10,8 +11,8 @@ enum class StrategyType(val displayName: String) {
 }
 
 data class StratStat(
-    var wins: Int = 0,
-    var losses: Int = 0
+    @Volatile var wins: Int = 0,
+    @Volatile var losses: Int = 0
 ) {
     val total: Int get() = wins + losses
     val winRate: Double get() = if (total == 0) 50.0 else (wins.toDouble() / total.toDouble()) * 100.0
@@ -19,13 +20,15 @@ data class StratStat(
 }
 
 class StrategyProfiler {
-    private val stats = mutableMapOf<String, StratStat>()
+    private val stats = ConcurrentHashMap<String, StratStat>()
     private fun key(symbol: String, tf: String, strat: StrategyType) = "$symbol|$tf|${strat.name}"
 
     fun recordOutcome(symbol: String, tf: String, strat: StrategyType, isWin: Boolean) {
         val k = key(symbol, tf, strat)
         val st = stats.getOrPut(k) { StratStat() }
-        if (isWin) st.wins++ else st.losses++
+        synchronized(st) {
+            if (isWin) st.wins++ else st.losses++
+        }
     }
 
     fun getStat(symbol: String, tf: String, strat: StrategyType): StratStat {

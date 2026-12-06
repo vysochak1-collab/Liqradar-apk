@@ -1,5 +1,8 @@
 package com.liqradar.v30
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -30,40 +33,49 @@ data class CandidateSetup(
 object QuantEngine {
 
     /**
-     * Початкове навчання на 85 000 свічках різних таймфреймів (15m, 1h, 4h) по 6 монетах.
+     * Початкове навчання на 85 000 свічках (5 монет * [10800 15m + 4200 1h + 2000 4h] = 85 000).
+     * Виконується у фоні з yield(), не блокує інтерфейс і живий моніторинг.
      */
-    fun pretrainOn85kCandles(nn: NeuralNet, profiler: StrategyProfiler) {
+    suspend fun pretrainOn85kCandles(nn: NeuralNet, profiler: StrategyProfiler) {
         if (nn.pretrainCompleted) return
 
         val plan = listOf(
-            Pair("4h", 1600),
-            Pair("1h", 3600),
-            Pair("15m", 9000)
+            Pair("4h", 2000),
+            Pair("1h", 4200),
+            Pair("15m", 10800)
         )
         var processed = 0
 
         for (symbol in ExchangeClient.WATCHLIST) {
             val loadedMap = mutableMapOf<String, List<Candle>>()
             for ((tf, count) in plan) {
-                val klines = ExchangeClient.fetchDeepHistoryKlines(symbol, tf, count) { batchCount ->
-                    processed += batchCount
+                val klines = withContext(Dispatchers.IO) {
+                    ExchangeClient.fetchDeepHistoryKlines(symbol, tf, count) { batchCount ->
+                        processed += batchCount
+                    }
                 }
                 loadedMap[tf] = klines
+                yield()
             }
             val k4h = loadedMap["4h"] ?: emptyList()
             val k1h = loadedMap["1h"] ?: emptyList()
             val k15m = loadedMap["15m"] ?: emptyList()
 
-            trainSingleTfHistory(symbol, "4h", k4h, k4h, k4h, nn, profiler)
-            trainSingleTfHistory(symbol, "1h", k1h, k1h, k4h, nn, profiler)
-            trainSingleTfHistory(symbol, "15m", k15m, k1h, k4h, nn, profiler)
+            withContext(Dispatchers.Default) {
+                trainSingleTfHistory(symbol, "4h", k4h, k4h, k4h, nn, profiler)
+                yield()
+                trainSingleTfHistory(symbol, "1h", k1h, k1h, k4h, nn, profiler)
+                yield()
+                trainSingleTfHistory(symbol, "15m", k15m, k1h, k4h, nn, profiler)
+                yield()
+            }
         }
 
         nn.totalCandlesAnalyzed = processed
         nn.pretrainCompleted = true
     }
 
-    private fun trainSingleTfHistory(
+    private suspend fun trainSingleTfHistory(
         symbol: String,
         tf: String,
         klines: List<Candle>,
@@ -79,6 +91,7 @@ object QuantEngine {
 
         var i = 35
         while (i < klines.size - 10) {
+            if (i % 200 == 0) yield()
             val curr = klines[i]
             while (idx1h + 1 < k1h.size && k1h[idx1h + 1].openTime <= curr.openTime) idx1h++
             while (idx4h + 1 < k4h.size && k4h[idx4h + 1].openTime <= curr.openTime) idx4h++
@@ -190,7 +203,6 @@ object QuantEngine {
         )
         if (candidates.isEmpty()) return null
 
-        // Індивідуальна топова стратегія для цієї монети і цього таймфрейму
         val bestCandidate = candidates.maxByOrNull { cand ->
             val st = profiler.getStat(snap.symbol, tf, cand.strategy)
             val rankBonus = when (profiler.getStrategyRank(snap.symbol, tf, cand.strategy)) {
@@ -225,7 +237,7 @@ object QuantEngine {
         var finalScore = bestCandidate.baseScore
         if (htfAlign > 0.35) finalScore += 8
         if (rank == 1) finalScore += 6
-        if (snap.exchangesOnline >= 4) finalScore += 5
+        if (snap.exchangesOnline >= 3) finalScore += 5
         if (direction == "LONG" && snap.fundingRate < -0.0002) finalScore += 4
         if (direction == "SHORT" && snap.fundingRate > 0.0003) finalScore += 4
 

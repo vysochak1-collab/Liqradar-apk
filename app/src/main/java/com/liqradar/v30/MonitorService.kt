@@ -11,6 +11,7 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 class MonitorService : Service() {
 
@@ -18,38 +19,50 @@ class MonitorService : Service() {
     private lateinit var prefs: PrefsStore
     private val nn = NeuralNet()
     private val profiler = StrategyProfiler()
-    private val activeSignals = mutableMapOf<String, TradeSignal>()
-    private val lastAlertTime = mutableMapOf<String, Long>()
+    private val activeSignals = ConcurrentHashMap<String, TradeSignal>()
+    private val lastAlertTime = ConcurrentHashMap<String, Long>()
 
     override fun onCreate() {
         super.onCreate()
         prefs = PrefsStore(this)
-        nn.deserialize(prefs.neuralWeightsJson)
-        nn.deserializeMemory(prefs.neuralMemoryJson)
-        profiler.deserialize(prefs.strategyProfilerJson)
         createChannels()
-        startForeground(1, buildNotification("LiqRadar v31 Pro Neural", "6 бірж + Adam ШІ (800 угод пам'яті)"))
-        startLoop()
+        startForeground(1, buildNotification("LiqRadar v31 Pro Neural", "4 біржі + Adam ШІ (800 угод пам'яті)"))
+        startEngine()
     }
 
-    private fun startLoop() {
-        scope.launch {
-            // 1. Стартове навчання на 85 000 свічках (15m, 1h, 4h)
+    private fun startEngine() {
+        // Завантажуємо ваги у фоні, щоб onCreate() миттєво відпустив головний потік
+        scope.launch(Dispatchers.IO) {
+            nn.deserialize(prefs.neuralWeightsJson)
+            nn.deserializeMemory(prefs.neuralMemoryJson)
+            profiler.deserialize(prefs.strategyProfilerJson)
+
+            // 1. Запускаємо 85k стартове навчання паралельно у фоні, НЕ блокуючи показ цін
             if (!nn.pretrainCompleted) {
-                QuantEngine.pretrainOn85kCandles(nn, profiler)
-                prefs.neuralWeightsJson = nn.serialize()
-                prefs.neuralMemoryJson = nn.serializeMemory()
-                prefs.strategyProfilerJson = profiler.serialize()
+                launch {
+                    QuantEngine.pretrainOn85kCandles(nn, profiler)
+                    prefs.neuralWeightsJson = nn.serialize()
+                    prefs.neuralMemoryJson = nn.serializeMemory()
+                    prefs.strategyProfilerJson = profiler.serialize()
+                }
             }
 
-            // 2. Основний цикл 24/7
+            // 2. Живий моніторинг стартує миттєво (всі 5 монет і 4 біржі паралельно)
             while (isActive) {
                 try {
-                    val intel = NewsSentimentEngine.getIntel()
-                    val statusCoins = JSONArray()
+                    val intel = NewsSentimentEngine.getIntelAsync()
 
-                    for (symbol in ExchangeClient.WATCHLIST) {
-                        val snap = ExchangeClient.fetchMTFSnapshot(symbol) ?: continue
+                    val snapshots = coroutineScope {
+                        ExchangeClient.WATCHLIST.map { symbol ->
+                            async { ExchangeClient.fetchMTFSnapshotParallel(symbol) }
+                        }.awaitAll().filterNotNull()
+                    }
+
+                    val statusCoins = JSONArray()
+                    var needSave = false
+
+                    for (snap in snapshots) {
+                        val symbol = snap.symbol
 
                         // Перевірка відкритих сигналів для навчання на помилках (TP/SL)
                         for (tf in ExchangeClient.TIMEFRAMES) {
@@ -64,10 +77,8 @@ class MonitorService : Service() {
                                 if (hitTp || hitSl) {
                                     nn.trainOnOutcome(openSig.features, if (hitTp) 1.0 else 0.0, lr = 0.004, countLive = true)
                                     profiler.recordOutcome(symbol, tf, openSig.strategy, hitTp)
-                                    prefs.neuralWeightsJson = nn.serialize()
-                                    prefs.neuralMemoryJson = nn.serializeMemory()
-                                    prefs.strategyProfilerJson = profiler.serialize()
                                     activeSignals.remove(sigKey)
+                                    needSave = true
                                     val resText = if (hitTp) "TP ДОСЯГНУТО (ШІ закріпив патерн)" else "SL (ШІ навчився на помилці)"
                                     notifySignal("${openSig.symbol} [$tf] ${openSig.direction}", resText)
                                 }
@@ -91,7 +102,7 @@ class MonitorService : Service() {
                                     val msg = "<b>${sig.symbol} [${sig.timeframe}] ${sig.direction}</b>\n" +
                                             "Топ-стратегія: ${sig.strategy.displayName} (WR ${"%.0f".format(sig.stratHistWinRate)}%)\n" +
                                             "Старші ТФ: ${sig.htfSummary}\n" +
-                                            "Вхід: ${"%.4f".format(sig.entryPrice)} (${sig.exchangesOnline}/6 бірж)\n" +
+                                            "Вхід: ${"%.4f".format(sig.entryPrice)} (${sig.exchangesOnline}/4 біржі)\n" +
                                             "SL: ${"%.4f".format(sig.stopLoss)} | TP1: ${"%.4f".format(sig.takeProfit1)}\n" +
                                             "ШІ Впевненість: ${"%.1f".format(sig.neuralProb * 100)}% | Score: ${sig.quantScore}"
                                     notifySignal("${sig.symbol} [${sig.timeframe}] ${sig.direction}", "${sig.strategy.displayName} (${"%.0f".format(sig.neuralProb * 100)}%)")
@@ -115,6 +126,12 @@ class MonitorService : Service() {
                         statusCoins.put(cObj)
                     }
 
+                    if (needSave) {
+                        prefs.neuralWeightsJson = nn.serialize()
+                        prefs.neuralMemoryJson = nn.serializeMemory()
+                        prefs.strategyProfilerJson = profiler.serialize()
+                    }
+
                     val st = JSONObject()
                     st.put("samples", nn.totalSamplesTrained)
                     st.put("wins", nn.wins)
@@ -129,7 +146,7 @@ class MonitorService : Service() {
 
                 } catch (_: Exception) {
                 }
-                delay(20_000L)
+                delay(12_000L) // Швидке оновлення кожні 12 секунд
             }
         }
     }
