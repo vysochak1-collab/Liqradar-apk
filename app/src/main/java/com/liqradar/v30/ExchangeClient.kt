@@ -2,139 +2,232 @@ package com.liqradar.v30
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 
 data class Candle(
-    val t: Long,
-    val o: Double,
-    val h: Double,
-    val l: Double,
-    val c: Double,
-    val v: Double
+    val openTime: Long,
+    val open: Double,
+    val high: Double,
+    val low: Double,
+    val close: Double,
+    val volume: Double,
+    val takerBuyVol: Double
+)
+
+data class MultiExchangeMTFSnapshot(
+    val symbol: String,
+    val binanceFuturesPrice: Double,
+    val binanceSpotPrice: Double,
+    val bybitPrice: Double,
+    val okxPrice: Double,
+    val bitgetPrice: Double,
+    val consensusPrice: Double,
+    val maxDivergencePct: Double,
+    val spotFuturesSpreadPct: Double,
+    val fundingRate: Double,
+    val openInterest: Double,
+    val orderbookImbalance: Double,
+    val klines15m: List<Candle>,
+    val klines1h: List<Candle>,
+    val klines4h: List<Candle>,
+    val exchangesOnline: Int
 )
 
 object ExchangeClient {
 
-    private fun tfToBybit(tf: String): String = when (tf) {
-        "1m" -> "1"
-        "5m" -> "5"
-        "15m" -> "15"
-        "30m" -> "30"
-        "1h" -> "60"
-        "4h" -> "240"
-        else -> "60"
+    val WATCHLIST = listOf("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "ZECUSDT", "HBARUSDT")
+    val TIMEFRAMES = listOf("15m", "1h", "4h")
+
+    fun fetchMTFSnapshot(symbol: String): MultiExchangeMTFSnapshot? {
+        val k15 = fetchBinanceKlines(symbol, "15m", 65)
+        val k1h = fetchBinanceKlines(symbol, "1h", 65)
+        val k4h = fetchBinanceKlines(symbol, "4h", 65)
+        if (k15.size < 30 || k1h.size < 30 || k4h.size < 30) return null
+
+        val binanceFut = fetchBinanceFuturesPrice(symbol) ?: k15.last().close
+        val binanceSpot = fetchBinanceSpotPrice(symbol) ?: binanceFut
+        val bybit = fetchBybitPrice(symbol)
+        val okx = fetchOkxPrice(symbol)
+        val bitget = fetchBitgetPrice(symbol)
+
+        val validPrices = listOfNotNull(binanceFut, bybit, okx, bitget).filter { it > 0.0 }
+        val consensus = if (validPrices.isNotEmpty()) validPrices.average() else binanceFut
+        val maxDiv = if (validPrices.size >= 2 && consensus > 0.0) {
+            ((validPrices.max() - validPrices.min()) / consensus) * 100.0
+        } else 0.0
+
+        val spotSpread = if (binanceSpot > 0.0) ((binanceFut - binanceSpot) / binanceSpot) * 100.0 else 0.0
+        val funding = fetchBinanceFunding(symbol)
+        val oi = fetchBinanceOI(symbol)
+        val obImbalance = fetchBinanceOrderbookImbalance(symbol)
+
+        return MultiExchangeMTFSnapshot(
+            symbol = symbol,
+            binanceFuturesPrice = binanceFut,
+            binanceSpotPrice = binanceSpot,
+            bybitPrice = bybit ?: 0.0,
+            okxPrice = okx ?: 0.0,
+            bitgetPrice = bitget ?: 0.0,
+            consensusPrice = consensus,
+            maxDivergencePct = maxDiv,
+            spotFuturesSpreadPct = spotSpread,
+            fundingRate = funding,
+            openInterest = oi,
+            orderbookImbalance = obImbalance,
+            klines15m = k15,
+            klines1h = k1h,
+            klines4h = k4h,
+            exchangesOnline = validPrices.size
+        )
     }
 
-    private fun httpGet(urlStr: String, timeoutMs: Int = 8500): String {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            setRequestProperty("User-Agent", "LiqRadarV30-Android/1.0")
+    /**
+     * Завантажує глибоку історію свічок пакетами по 1500 шт (пагінація назад у часі)
+     * для стартового навчання нейромережі на 100 000 свічках.
+     */
+    fun fetchDeepHistoryKlines(
+        symbol: String,
+        interval: String,
+        targetCount: Int,
+        onBatchLoaded: (Int) -> Unit = {}
+    ): List<Candle> {
+        val result = ArrayList<Candle>(targetCount)
+        var endTime: Long? = null
+        var remaining = targetCount
+
+        while (remaining > 0) {
+            val batchSize = minOf(1500, remaining)
+            val batch = fetchBinanceKlines(symbol, interval, batchSize, endTime)
+            if (batch.isEmpty()) break
+
+            result.addAll(0, batch) // Додаємо на початок для хронологічного порядку
+            onBatchLoaded(batch.size)
+            remaining -= batch.size
+            if (batch.size < batchSize) break
+
+            endTime = batch.first().openTime - 1L
+            try { Thread.sleep(110) } catch (_: Exception) {}
         }
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw RuntimeException("HTTP $code")
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
-                return br.readText()
-            }
-        } finally {
-            conn.disconnect()
-        }
+        return result
     }
 
-    private fun fetchBinanceCandles(sym: String, tf: String, limit: Int): List<Candle> {
-        val raw = httpGet("https://fapi.binance.com/fapi/v1/klines?symbol=$sym&interval=$tf&limit=$limit")
-        val arr = JSONArray(raw)
-        val out = ArrayList<Candle>(arr.length())
-        for (i in 0 until arr.length()) {
-            val k = arr.getJSONArray(i)
-            out.add(
-                Candle(
-                    t = k.getLong(0),
-                    o = k.getString(1).toDouble(),
-                    h = k.getString(2).toDouble(),
-                    l = k.getString(3).toDouble(),
-                    c = k.getString(4).toDouble(),
-                    v = k.getString(5).toDouble()
+    fun fetchBinanceKlines(
+        symbol: String,
+        interval: String = "15m",
+        limit: Int = 100,
+        endTime: Long? = null
+    ): List<Candle> {
+        val endParam = if (endTime != null) "&endTime=$endTime" else ""
+        val url = "https://fapi.binance.com/fapi/v1/klines?symbol=$symbol&interval=$interval&limit=$limit$endParam"
+        val txt = httpGet(url) ?: return emptyList()
+        return try {
+            val arr = JSONArray(txt)
+            val list = ArrayList<Candle>(arr.length())
+            for (i in 0 until arr.length()) {
+                val c = arr.getJSONArray(i)
+                list.add(
+                    Candle(
+                        openTime = c.getLong(0),
+                        open = c.getDouble(1),
+                        high = c.getDouble(2),
+                        low = c.getDouble(3),
+                        close = c.getDouble(4),
+                        volume = c.getDouble(5),
+                        takerBuyVol = c.getDouble(9)
+                    )
                 )
-            )
-        }
-        if (out.isEmpty()) throw RuntimeException("Empty Binance klines")
-        return out
-    }
-
-    private fun fetchBybitCandles(sym: String, tf: String, limit: Int): List<Candle> {
-        val iv = tfToBybit(tf)
-        val raw = httpGet("https://api.bybit.com/v5/market/kline?category=linear&symbol=$sym&interval=$iv&limit=$limit")
-        val root = JSONObject(raw)
-        val list = root.optJSONObject("result")?.optJSONArray("list")
-            ?: throw RuntimeException("Empty Bybit klines")
-        val out = ArrayList<Candle>(list.length())
-        for (i in list.length() - 1 downTo 0) {
-            val k = list.getJSONArray(i)
-            out.add(
-                Candle(
-                    t = k.getString(0).toLong(),
-                    o = k.getString(1).toDouble(),
-                    h = k.getString(2).toDouble(),
-                    l = k.getString(3).toDouble(),
-                    c = k.getString(4).toDouble(),
-                    v = k.getString(5).toDouble()
-                )
-            )
-        }
-        if (out.isEmpty()) throw RuntimeException("Empty Bybit list")
-        return out
-    }
-
-    fun fetchCandles(sym: String, tf: String, limit: Int, primary: String): List<Candle> {
-        return if (primary == "bybit") {
-            try {
-                fetchBybitCandles(sym, tf, limit)
-            } catch (_: Exception) {
-                fetchBinanceCandles(sym, tf, limit)
             }
-        } else {
-            try {
-                fetchBinanceCandles(sym, tf, limit)
-            } catch (_: Exception) {
-                fetchBybitCandles(sym, tf, limit)
-            }
+            list
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
-    fun sendTelegram(token: String, chatId: String, htmlText: String): Pair<Boolean, String> {
-        if (token.isBlank() || chatId.isBlank()) return false to "Не заповнено Token або Chat ID"
-        val conn = (URL("https://api.telegram.org/bot$token/sendMessage").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 9000
-            readTimeout = 9000
-            setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+    private fun fetchBinanceFuturesPrice(symbol: String): Double? {
+        val txt = httpGet("https://fapi.binance.com/fapi/v1/ticker/price?symbol=$symbol") ?: return null
+        return try { JSONObject(txt).optDouble("price", 0.0).takeIf { it > 0.0 } } catch (_: Exception) { null }
+    }
+
+    private fun fetchBinanceSpotPrice(symbol: String): Double? {
+        val txt = httpGet("https://api.binance.com/api/v3/ticker/price?symbol=$symbol") ?: return null
+        return try { JSONObject(txt).optDouble("price", 0.0).takeIf { it > 0.0 } } catch (_: Exception) { null }
+    }
+
+    private fun fetchBybitPrice(symbol: String): Double? {
+        val txt = httpGet("https://api.bybit.com/v5/market/tickers?category=linear&symbol=$symbol") ?: return null
+        return try {
+            val list = JSONObject(txt).getJSONObject("result").getJSONArray("list")
+            if (list.length() > 0) list.getJSONObject(0).optString("lastPrice", "0").toDoubleOrNull() else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun fetchOkxPrice(symbol: String): Double? {
+        val base = symbol.removeSuffix("USDT")
+        val instId = "$base-USDT-SWAP"
+        val txt = httpGet("https://www.okx.com/api/v5/market/ticker?instId=$instId") ?: return null
+        return try {
+            val data = JSONObject(txt).getJSONArray("data")
+            if (data.length() > 0) data.getJSONObject(0).optString("last", "0").toDoubleOrNull() else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun fetchBitgetPrice(symbol: String): Double? {
+        val txt = httpGet("https://api.bitget.com/api/v2/mix/market/ticker?productType=USDT-FUTURES&symbol=$symbol") ?: return null
+        return try {
+            val data = JSONObject(txt).getJSONArray("data")
+            if (data.length() > 0) data.getJSONObject(0).optString("lastPr", "0").toDoubleOrNull() else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun fetchBinanceFunding(symbol: String): Double {
+        val txt = httpGet("https://fapi.binance.com/fapi/v1/premiumIndex?symbol=$symbol") ?: return 0.0
+        return try { JSONObject(txt).optString("lastFundingRate", "0").toDoubleOrNull() ?: 0.0 } catch (_: Exception) { 0.0 }
+    }
+
+    private fun fetchBinanceOI(symbol: String): Double {
+        val txt = httpGet("https://fapi.binance.com/fapi/v1/openInterest?symbol=$symbol") ?: return 0.0
+        return try { JSONObject(txt).optString("openInterest", "0").toDoubleOrNull() ?: 0.0 } catch (_: Exception) { 0.0 }
+    }
+
+    private fun fetchBinanceOrderbookImbalance(symbol: String): Double {
+        val txt = httpGet("https://fapi.binance.com/fapi/v1/depth?symbol=$symbol&limit=20") ?: return 0.0
+        return try {
+            val obj = JSONObject(txt)
+            val bids = obj.getJSONArray("bids")
+            val asks = obj.getJSONArray("asks")
+            var bidSum = 0.0
+            var askSum = 0.0
+            for (i in 0 until bids.length()) bidSum += bids.getJSONArray(i).getDouble(1)
+            for (i in 0 until asks.length()) askSum += asks.getJSONArray(i).getDouble(1)
+            val total = bidSum + askSum
+            if (total > 0.0) ((bidSum - askSum) / total).coerceIn(-1.0, 1.0) else 0.0
+        } catch (_: Exception) { 0.0 }
+    }
+
+    fun sendTelegram(token: String, chatId: String, message: String): Boolean {
+        if (token.isBlank() || chatId.isBlank()) return false
+        return try {
+            val encoded = java.net.URLEncoder.encode(message, "UTF-8")
+            val url = "https://api.telegram.org/bot$token/sendMessage?chat_id=$chatId&text=$encoded&parse_mode=HTML"
+            httpGet(url) != null
+        } catch (_: Exception) {
+            false
         }
-        try {
-            val body = "chat_id=${URLEncoder.encode(chatId, "UTF-8")}" +
-                "&text=${URLEncoder.encode(htmlText, "UTF-8")}" +
-                "&parse_mode=HTML&disable_web_page_preview=true"
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            val resp = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-            val j = JSONObject(resp)
-            return if (j.optBoolean("ok", false)) {
-                true to "Доставлено"
-            } else {
-                false to j.optString("description", "Telegram error")
-            }
-        } catch (e: Exception) {
-            return false to (e.message ?: "Network error")
-        } finally {
-            conn.disconnect()
+    }
+
+    private fun httpGet(urlStr: String): String? {
+        return try {
+            val conn = URL(urlStr).openConnection() as HttpURLConnection
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 6000
+            conn.readTimeout = 6000
+            conn.setRequestProperty("User-Agent", "LiqRadarPro/32")
+            if (conn.responseCode == 200) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else null
+        } catch (_: Exception) {
+            null
         }
     }
 }

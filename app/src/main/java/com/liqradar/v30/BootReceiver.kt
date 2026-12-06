@@ -6,11 +6,9 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 
 class BootReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action == Intent.ACTION_BOOT_COMPLETED && PrefsStore.isBgEnabled(context)) {
-            val svc = Intent(context, MonitorService::class.java).apply {
-                action = MonitorService.ACTION_START
-            }
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+            val svc = Intent(context, MonitorService::class.java)
             ContextCompat.startForegroundService(context, svc)
         }
     }

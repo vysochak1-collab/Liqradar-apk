@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LiqRadar v32 MTF Pro Neural</title>
+<style>
+  body { background:#0b0e14; color:#e6edf3; font-family:system-ui,-apple-system,sans-serif; margin:0; padding:12px; }
+  .card { background:#131924; border:1px solid #1f2a3c; border-radius:12px; padding:12px; margin-bottom:12px; }
+  h2 { margin:0 0 8px 0; font-size:15px; color:#00e5ff; display:flex; justify-content:space-between; align-items:center; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+  .stat { background:#0e131c; padding:8px; border-radius:8px; text-align:center; }
+  .stat .lbl { font-size:10px; color:#8b949e; }
+  .stat .val { font-size:14px; font-weight:700; margin-top:2px; }
+  .green { color:#00e676; } .red { color:#ff5252; } .cyan { color:#00e5ff; } .amber { color:#ffd54f; }
+  .bar-bg { background:#0b0e14; border-radius:6px; height:8px; overflow:hidden; margin-top:6px; }
+  .bar-fill { background:linear-gradient(90deg,#00e5ff,#00e676); height:100%; width:0%; transition:width 0.4s; }
+  .coin-box { background:#0e131c; border:1px solid #1f2a3c; border-radius:10px; padding:10px; margin-bottom:8px; }
+  .coin-head { display:flex; justify-content:space-between; font-size:14px; font-weight:700; margin-bottom:6px; }
+  .tf-row { font-size:11px; color:#b0bec5; display:flex; justify-content:space-between; margin-top:3px; }
+  input { width:100%; box-sizing:border-box; background:#0b0e14; border:1px solid #2b384e; color:#fff; padding:8px; border-radius:8px; margin-bottom:8px; }
+  button { width:100%; background:#00e5ff; color:#000; font-weight:700; border:none; padding:10px; border-radius:8px; cursor:pointer; }
+  .badge { padding:2px 6px; border-radius:6px; font-size:10px; font-weight:700; background:#1f2a3c; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>LiqRadar v32 MTF Neural <span class="badge cyan">15M / 1H / 4H</span></h2>
+    <div class="grid">
+      <div class="stat"><div class="lbl">Свічок ШІ</div><div class="val cyan" id="nnCandles">0</div></div>
+      <div class="stat"><div class="lbl">ШІ Прикладів</div><div class="val amber" id="nnSamples">0</div></div>
+      <div class="stat"><div class="lbl">Макро / FUD</div><div class="val" id="macroState">OK</div></div>
+    </div>
+    <div style="font-size:11px;color:#8b949e;margin-top:8px;" id="pretrainText">Підготовка до навчання на 100 000 свічках...</div>
+    <div class="bar-bg"><div class="bar-fill" id="pretrainBar"></div></div>
+  </div>
+
+  <div class="card">
+    <h2>Режим «Полювання на стопи»
+      <input type="checkbox" id="stopHuntToggle" style="width:auto;margin:0;" checked onchange="toggleStopHunt()">
+    </h2>
+    <div style="font-size:11px;color:#8b949e;">Індивідуальний підбір стратегій під кожну монету і ТФ з фільтром старшого тренду (4H/1H).</div>
+  </div>
+
+  <div class="card">
+    <h2>Індивідуальні стратегії (Live MTF)</h2>
+    <div id="coinsContainer"><div style="font-size:12px;color:#8b949e;">Очікування завершення стартового навчання...</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Telegram Сповіщення</h2>
+    <input id="tgToken" placeholder="Bot Token (від @BotFather)">
+    <input id="tgChat" placeholder="Chat ID">
+    <button onclick="saveTg()">Зберегти Telegram</button>
+  </div>
+
+<script>
+function loadInit() {
+  if (window.AndroidBridge) {
+    document.getElementById('tgToken').value = AndroidBridge.getTgToken();
+    document.getElementById('tgChat').value = AndroidBridge.getTgChatId();
+  }
+}
+function saveTg() {
+  if (window.AndroidBridge) {
+    AndroidBridge.saveTelegram(document.getElementById('tgToken').value, document.getElementById('tgChat').value);
+    alert('Збережено!');
+  }
+}
+function toggleStopHunt() {
+  if (window.AndroidBridge) {
+    AndroidBridge.setStopHunt(document.getElementById('stopHuntToggle').checked);
+  }
+}
+function refresh() {
+  if (!window.AndroidBridge) return;
+  try {
+    const d = JSON.parse(AndroidBridge.getStatusJson() || '{}');
+    if (d.pretrainPct !== undefined) {
+      document.getElementById('nnCandles').innerText = (d.candlesAnalyzed || 0).toLocaleString();
+      document.getElementById('nnSamples').innerText = (d.samples || 0).toLocaleString();
+      document.getElementById('pretrainText').innerText = d.pretrainStage || '';
+      document.getElementById('pretrainBar').style.width = (d.pretrainPct || 0) + '%';
+      const fud = d.fudRisk || 0;
+      const mEl = document.getElementById('macroState');
+      mEl.innerText = fud > 0.65 ? 'FUD VETO' : ('F&G ' + (d.fng || 50));
+      mEl.className = 'val ' + (fud > 0.65 ? 'red' : 'green');
+      document.getElementById('stopHuntToggle').checked = !!d.stopHunt;
+    }
+    if (d.coins && d.coins.length) {
+      let html = '';
+      d.coins.forEach(c => {
+        const hCls = c.htf4h === 'BULL' ? 'green' : (c.htf4h === 'BEAR' ? 'red' : 'amber');
+        html += `<div class="coin-box">
+          <div class="coin-head">
+            <span>${c.symbol} <span class="badge ${hCls}">4H: ${c.htf4h}</span></span>
+            <span class="cyan">${Number(c.price).toFixed(4)} (${c.exchanges}/4)</span>
+          </div>
+          <div class="tf-row"><span>15m Топ:</span><b>${c.best15m}</b></div>
+          <div class="tf-row"><span>1h Топ:</span><b>${c.best1h}</b></div>
+          <div class="tf-row"><span>4h Топ:</span><b>${c.best4h}</b></div>
+          <div class="tf-row"><span>Статус:</span><b class="green">${c.active}</b></div>
+        </div>`;
+      });
+      document.getElementById('coinsContainer').innerHTML = html;
+    }
+  } catch (e) {}
+}
+loadInit();
+setInterval(refresh, 2500);
+refresh();
+</script>
+</body>
+</html>

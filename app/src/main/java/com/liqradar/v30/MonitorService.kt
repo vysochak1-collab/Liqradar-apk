@@ -1,199 +1,215 @@
 package com.liqradar.v30
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import androidx.core.app.NotificationCompat
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MonitorService : Service() {
 
-    companion object {
-        const val CHANNEL_STATUS = "liqradar_bg_status"
-        const val CHANNEL_ALERTS = "liqradar_trade_alerts"
-        const val NOTIF_STATUS_ID = 1001
-        const val ACTION_START = "com.liqradar.v30.START"
-        const val ACTION_STOP = "com.liqradar.v30.STOP"
-        const val ACTION_SCAN_NOW = "com.liqradar.v30.SCAN_NOW"
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private lateinit var prefs: PrefsStore
+    private val nn = NeuralNet()
+    private val profiler = StrategyProfiler()
+    // key = "BTCUSDT|15m"
+    private val activeSignals = mutableMapOf<String, TradeSignal>()
+    private val lastAlertTime = mutableMapOf<String, Long>()
 
-        @Volatile
-        var isRunning: Boolean = false
-    }
-
-    private var scheduler: ScheduledExecutorService? = null
-    private val scanBusy = AtomicBoolean(false)
-    private var alertCounter = 2000
+    @Volatile
+    private var pretrainStageText = "Ініціалізація..."
+    @Volatile
+    private var pretrainPct = 0
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannels()
+        prefs = PrefsStore(this)
+        nn.deserialize(prefs.neuralWeightsJson)
+        profiler.deserialize(prefs.strategyProfilerJson)
+        createChannels()
+        startForeground(1, buildNotification("LiqRadar v32 MTF Pro", "Запуск 100k навчання + 4 біржі"))
+        startLoop()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                PrefsStore.setBgEnabled(this, false)
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_SCAN_NOW -> {
-                ensureForeground("LiqRadar v30 • Ручний скан 5 монет...")
-                if (scheduler == null || scheduler!!.isShutdown) {
-                    scheduler = Executors.newSingleThreadScheduledExecutor()
+    private fun startLoop() {
+        scope.launch {
+            // 1. Стартове навчання на 100 000+ свічках (виконується 1 раз, далі зберігається)
+            if (!nn.pretrainCompleted || nn.totalCandlesAnalyzed < 95_000) {
+                QuantEngine.pretrainOn100kCandles(nn, profiler) { done, total, stage ->
+                    pretrainStageText = stage
+                    pretrainPct = ((done.toDouble() / total.coerceAtLeast(1)) * 100.0).toInt().coerceIn(0, 100)
+                    publishPretrainStatus(done, total)
                 }
-                scheduler?.execute { executeScanCycle() }
-                return START_STICKY
+                prefs.neuralWeightsJson = nn.serialize()
+                prefs.strategyProfilerJson = profiler.serialize()
+            } else {
+                pretrainPct = 100
+                pretrainStageText = "Навчено (${nn.totalCandlesAnalyzed} свічок)"
+            }
+
+            // 2. Основний цикл 24/7: 15m, 1h, 4h по 6 монетах з 4 бірж
+            while (isActive) {
+                try {
+                    val intel = NewsSentimentEngine.getIntel()
+                    val statusCoins = JSONArray()
+
+                    for (symbol in ExchangeClient.WATCHLIST) {
+                        val snap = ExchangeClient.fetchMTFSnapshot(symbol) ?: continue
+
+                        // Перевірка відкритих сигналів по всіх 3 таймфреймах (навчання на помилках)
+                        for (tf in ExchangeClient.TIMEFRAMES) {
+                            val sigKey = "$symbol|$tf"
+                            val openSig = activeSignals[sigKey]
+                            if (openSig != null) {
+                                val hitTp = (openSig.direction == "LONG" && snap.consensusPrice >= openSig.takeProfit1) ||
+                                        (openSig.direction == "SHORT" && snap.consensusPrice <= openSig.takeProfit1)
+                                val hitSl = (openSig.direction == "LONG" && snap.consensusPrice <= openSig.stopLoss) ||
+                                        (openSig.direction == "SHORT" && snap.consensusPrice >= openSig.stopLoss)
+
+                                if (hitTp || hitSl) {
+                                    nn.trainOnOutcome(openSig.features, if (hitTp) 1.0 else 0.0, lr = 0.025, countLive = true)
+                                    profiler.recordOutcome(symbol, tf, openSig.strategy, hitTp)
+                                    prefs.neuralWeightsJson = nn.serialize()
+                                    prefs.strategyProfilerJson = profiler.serialize()
+                                    activeSignals.remove(sigKey)
+
+                                    val resText = if (hitTp) "TP ДОСЯГНУТО (ШІ +1 до досвіду)" else "SL (ШІ скоригував ваги)"
+                                    notifySignal("${openSig.symbol} [$tf] ${openSig.direction}", resText)
+                                }
+                            }
+                        }
+
+                        // Мультитаймфреймовий пошук нових сигналів (15m, 1h, 4h)
+                        val newSignals = QuantEngine.analyzeMultiTimeframe(
+                            snap = snap,
+                            intel = intel,
+                            nn = nn,
+                            profiler = profiler,
+                            stopHuntEnabled = prefs.stopHuntEnabled
+                        )
+
+                        for (sig in newSignals) {
+                            val sigKey = "${sig.symbol}|${sig.timeframe}"
+                            if (!activeSignals.containsKey(sigKey)) {
+                                val lastTime = lastAlertTime[sigKey] ?: 0L
+                                val cooldownMs = when (sig.timeframe) {
+                                    "15m" -> 15 * 60 * 1000L
+                                    "1h" -> 45 * 60 * 1000L
+                                    else -> 120 * 60 * 1000L
+                                }
+                                if (System.currentTimeMillis() - lastTime > cooldownMs) {
+                                    activeSignals[sigKey] = sig
+                                    lastAlertTime[sigKey] = System.currentTimeMillis()
+
+                                    val msg = "<b>${sig.symbol} [${sig.timeframe}] ${sig.direction}</b>\n" +
+                                            "Топ-стратегія: ${sig.strategy.displayName} (WR ${"%.0f".format(sig.stratHistWinRate)}%)\n" +
+                                            "Старші ТФ: ${sig.htfSummary}\n" +
+                                            "Вхід: ${"%.4f".format(sig.entryPrice)} (${sig.exchangesOnline}/4 біржі)\n" +
+                                            "SL: ${"%.4f".format(sig.stopLoss)} | TP1: ${"%.4f".format(sig.takeProfit1)} | TP2: ${"%.4f".format(sig.takeProfit2)}\n" +
+                                            "ШІ Впевненість: ${"%.1f".format(sig.neuralProb * 100)}% | Score: ${sig.quantScore}"
+
+                                    notifySignal("${sig.symbol} [${sig.timeframe}] ${sig.direction}", "${sig.strategy.displayName} (${"%.0f".format(sig.neuralProb * 100)}%)")
+                                    ExchangeClient.sendTelegram(prefs.tgToken, prefs.tgChatId, msg)
+                                }
+                            }
+                        }
+
+                        val best15 = profiler.getBestStrategy(symbol, "15m")
+                        val best1h = profiler.getBestStrategy(symbol, "1h")
+                        val best4h = profiler.getBestStrategy(symbol, "4h")
+                        val bias4h = QuantEngine.calcTrendBias(snap.klines4h)
+
+                        val cObj = JSONObject()
+                        cObj.put("symbol", symbol)
+                        cObj.put("price", snap.consensusPrice)
+                        cObj.put("exchanges", snap.exchangesOnline)
+                        cObj.put("htf4h", if (bias4h > 0.15) "BULL" else if (bias4h < -0.15) "BEAR" else "FLAT")
+                        cObj.put("best15m", "${best15.first.displayName} (${"%.0f".format(best15.second.winRate)}%)")
+                        cObj.put("best1h", "${best1h.first.displayName} (${"%.0f".format(best1h.second.winRate)}%)")
+                        cObj.put("best4h", "${best4h.first.displayName} (${"%.0f".format(best4h.second.winRate)}%)")
+                        val actList = listOfNotNull(
+                            activeSignals["$symbol|15m"]?.let { "15m:${it.direction}" },
+                            activeSignals["$symbol|1h"]?.let { "1h:${it.direction}" },
+                            activeSignals["$symbol|4h"]?.let { "4h:${it.direction}" }
+                        )
+                        cObj.put("active", if (actList.isEmpty()) "SCAN" else actList.joinToString(" "))
+                        statusCoins.put(cObj)
+                    }
+
+                    val st = JSONObject()
+                    st.put("pretrainPct", pretrainPct)
+                    st.put("pretrainStage", pretrainStageText)
+                    st.put("candlesAnalyzed", nn.totalCandlesAnalyzed)
+                    st.put("samples", nn.totalSamplesTrained)
+                    st.put("winrate", nn.getLiveWinRate())
+                    st.put("fng", intel.fearGreedIndex)
+                    st.put("fudRisk", intel.fudRiskScore)
+                    st.put("stopHunt", prefs.stopHuntEnabled)
+                    st.put("coins", statusCoins)
+                    prefs.lastStatusJson = st.toString()
+
+                } catch (_: Exception) {
+                }
+                delay(25_000L)
             }
         }
+    }
 
-        PrefsStore.setBgEnabled(this, true)
-        isRunning = true
-        ensureForeground("LiqRadar v30 • 24/7 фоновий моніторинг активний")
+    private fun publishPretrainStatus(done: Int, total: Int) {
+        val st = JSONObject()
+        st.put("pretrainPct", pretrainPct)
+        st.put("pretrainStage", pretrainStageText)
+        st.put("candlesAnalyzed", done)
+        st.put("samples", nn.totalSamplesTrained)
+        st.put("winrate", nn.getLiveWinRate())
+        st.put("fng", 50)
+        st.put("fudRisk", 0.0)
+        st.put("stopHunt", prefs.stopHuntEnabled)
+        st.put("coins", JSONArray())
+        prefs.lastStatusJson = st.toString()
+    }
 
-        if (scheduler == null || scheduler!!.isShutdown) {
-            scheduler = Executors.newSingleThreadScheduledExecutor()
-            scheduler!!.scheduleWithFixedDelay(
-                { executeScanCycle() },
-                3L,
-                60L,
-                TimeUnit.SECONDS
+    private fun createChannels() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(
+                NotificationChannel("liq_bg", "LiqRadar Background", NotificationManager.IMPORTANCE_LOW)
+            )
+            nm.createNotificationChannel(
+                NotificationChannel("liq_sig", "LiqRadar Signals", NotificationManager.IMPORTANCE_HIGH)
             )
         }
-        return START_STICKY
     }
 
-    private fun ensureForeground(text: String) {
-        val notif = buildStatusNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_STATUS_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_STATUS_ID, notif)
-        }
-    }
-
-    private fun executeScanCycle() {
-        if (!scanBusy.compareAndSet(false, true)) return
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiqRadarV30::ScanWakeLock")
-        try {
-            wl.acquire(25_000L)
-            val summary = QuantEngine.runScanCycle(this)
-            updateStatusNotification(summary.statusLine)
-
-            val token = PrefsStore.getTgToken(this)
-            val chatId = PrefsStore.getTgChatId(this)
-            val onSig = PrefsStore.isTgOnSignal(this)
-            val onClose = PrefsStore.isTgOnClose(this)
-            val onCrash = PrefsStore.isTgOnBtcCrash(this)
-
-            for (a in summary.alerts) {
-                postLocalAlert(a.title, a.shortBody)
-                val shouldTg = when {
-                    a.title.startsWith("⚡") -> onCrash
-                    a.isExit -> onClose || onSig
-                    else -> onSig
-                }
-                if (shouldTg && token.isNotBlank() && chatId.isNotBlank()) {
-                    ExchangeClient.sendTelegram(token, chatId, a.telegramHtml)
-                }
-            }
-        } catch (e: Exception) {
-            val msg = "Помилка мережі: ${e.message ?: "retry 60s"}"
-            PrefsStore.setLastStatus(this, msg)
-            updateStatusNotification(msg)
-        } finally {
-            try { if (wl.isHeld) wl.release() } catch (_: Exception) {}
-            scanBusy.set(false)
-        }
-    }
-
-    private fun createNotificationChannels() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val statusCh = NotificationChannel(
-            CHANNEL_STATUS,
-            "Фоновий моніторинг LiqRadar",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "Постійний статус сканування 5 монет у фоні"
-            setShowBadge(false)
-        }
-        val alertCh = NotificationChannel(
-            CHANNEL_ALERTS,
-            "Торгові сигнали LiqRadar",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Входи, динамічні виходи та BTC-Щит"
-            enableVibration(true)
-        }
-        nm.createNotificationChannel(statusCh)
-        nm.createNotificationChannel(alertCh)
-    }
-
-    private fun buildStatusNotification(text: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val stopIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, MonitorService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return NotificationCompat.Builder(this, CHANNEL_STATUS)
-            .setSmallIcon(R.drawable.ic_stat_radar)
-            .setContentTitle("LiqRadar v30 • Фон 24/7")
-            .setContentText(text)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(openIntent)
-            .addAction(0, "Зупинити", stopIntent)
-            .build()
-    }
-
-    private fun updateStatusNotification(text: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_STATUS_ID, buildStatusNotification(text))
-    }
-
-    private fun postLocalAlert(title: String, body: String) {
-        val openIntent = PendingIntent.getActivity(
-            this, alertCounter,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val n = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+    private fun buildNotification(title: String, text: String) =
+        NotificationCompat.Builder(this, "liq_bg")
             .setSmallIcon(R.drawable.ic_stat_radar)
             .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .setContentIntent(openIntent)
+            .setContentText(text)
+            .setOngoing(true)
             .build()
+
+    private fun notifySignal(title: String, text: String) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(++alertCounter, n)
+        val n = NotificationCompat.Builder(this, "liq_sig")
+            .setSmallIcon(R.drawable.ic_stat_radar)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        nm.notify((System.currentTimeMillis() % 10000).toInt(), n)
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onBind(intent: Intent?): IBinder? = null
     override fun onDestroy() {
-        isRunning = false
-        scheduler?.shutdownNow()
-        scheduler = null
+        scope.cancel()
         super.onDestroy()
     }
-
-    override fun onBind(intent: Intent?): IBinder? = null
 }
