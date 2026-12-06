@@ -7,17 +7,16 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 import kotlin.random.Random
 
-data class ReplaySample(
+data class TradeMemory(
     val features: DoubleArray,
     val target: Double
 )
 
 /**
- * Професійна глибока нейромережа (Deep MLP: 16 -> 32 -> 16 -> 8 -> 1)
+ * Потужна глибока нейромережа (Deep MLP: 16 -> 32 -> 16 -> 8 -> 1)
  * - Оптимізатор Adam (Adaptive Moment Estimation)
- * - Experience Replay Buffer (пам'ять останніх 240 угод проти "забування")
- * - L2-регуляризація + Gradient Clipping + LeakyReLU
- * - Окремий облік стартового навчання (85k свічок) та реального Live-навчання
+ * - Постійна пам'ять на 800 угод (Experience Replay Buffer) із збереженням на диск
+ * - Навчання на помилках (TP/SL) + L2-регуляризація + Gradient Clipping
  */
 class NeuralNet(
     val inputSize: Int = 16,
@@ -25,7 +24,6 @@ class NeuralNet(
     val h2Size: Int = 16,
     val h3Size: Int = 8
 ) {
-    // Weights & Biases
     private var w1 = Array(inputSize) { DoubleArray(h1Size) }
     private var b1 = DoubleArray(h1Size)
     private var w2 = Array(h1Size) { DoubleArray(h2Size) }
@@ -35,7 +33,7 @@ class NeuralNet(
     private var w4 = DoubleArray(h3Size)
     private var b4 = 0.0
 
-    // Adam 1st & 2nd moments
+    // Adam moments
     private var mw1 = Array(inputSize) { DoubleArray(h1Size) }
     private var vw1 = Array(inputSize) { DoubleArray(h1Size) }
     private var mb1 = DoubleArray(h1Size)
@@ -58,21 +56,18 @@ class NeuralNet(
 
     private var adamStep: Int = 0
 
-    // Experience Replay Buffer
-    private val replayBuffer = ArrayDeque<ReplaySample>(250)
-    private val maxReplaySize = 240
+    // Пам'ять на 800 останніх угод (Experience Replay)
+    private val maxMemorySize = 800
+    private val replayBuffer = ArrayDeque<TradeMemory>(maxMemorySize + 10)
     private val rnd = Random(2026)
 
-    // Stats
     var totalCandlesAnalyzed: Int = 0
     var totalSamplesTrained: Int = 0
         private set
     var pretrainCompleted: Boolean = false
-    var liveWins: Int = 0
+    var wins: Int = 0
         private set
-    var liveLosses: Int = 0
-        private set
-    var emaLoss: Double = 0.693
+    var losses: Int = 0
         private set
 
     init {
@@ -127,39 +122,33 @@ class NeuralNet(
     }
 
     /**
-     * Навчання на одному прикладі через Adam + збереження в Replay Buffer.
-     * Для реальних угод (countLive = true) додатково проганяє mini-batch replay,
-     * щоб закріпити урок на помилці без втрати попередніх знань.
+     * Навчання на результаті угоди + запис у пам'ять (до 800 угод).
+     * При реальному закритті (countLive = true) робить Experience Replay по пам'яті.
      */
-    fun trainOnOutcome(
-        features: DoubleArray,
-        target: Double,
-        lr: Double = 0.003,
-        countLive: Boolean = true
-    ): Double {
-        if (features.size != inputSize) return 0.5
+    fun trainOnOutcome(features: DoubleArray, target: Double, lr: Double = 0.003, countLive: Boolean = true) {
+        if (features.size != inputSize) return
 
-        val predBefore = stepAdam(features, target, lr)
+        stepAdam(features, target, lr)
         totalSamplesTrained++
 
-        if (replayBuffer.size >= maxReplaySize) replayBuffer.removeFirst()
-        replayBuffer.addLast(ReplaySample(features.copyOf(), target))
+        if (replayBuffer.size >= maxMemorySize) {
+            replayBuffer.removeFirst()
+        }
+        replayBuffer.addLast(TradeMemory(features.copyOf(), target))
 
         if (countLive) {
-            if (target >= 0.5) liveWins++ else liveLosses++
-            // Посилене навчання на реальній помилці/успіху + Experience Replay
-            stepAdam(features, target, lr * 1.2)
-            if (replayBuffer.size >= 12) {
-                for (rIdx in 0 until 8) {
-                    val sample = replayBuffer[rnd.nextInt(replayBuffer.size)]
-                    stepAdam(sample.features, sample.target, lr * 0.5)
-                }
+            if (target >= 0.5) wins++ else losses++
+            // Посилена корекція на реальній помилці/успіху + повторення з пам'яті 800 угод
+            stepAdam(features, target, lr * 1.25)
+            val replayBatch = minOf(16, replayBuffer.size)
+            for (k in 0 until replayBatch) {
+                val sample = replayBuffer[rnd.nextInt(replayBuffer.size)]
+                stepAdam(sample.features, sample.target, lr * 0.5)
             }
         }
-        return predBefore
     }
 
-    private fun stepAdam(features: DoubleArray, target: Double, lr: Double): Double {
+    private fun stepAdam(features: DoubleArray, target: Double, lr: Double) {
         adamStep++
         val beta1 = 0.9
         val beta2 = 0.999
@@ -168,14 +157,12 @@ class NeuralNet(
         val bc1 = 1.0 - beta1.pow(adamStep.coerceAtMost(5000))
         val bc2 = 1.0 - beta2.pow(adamStep.coerceAtMost(5000))
 
-        // Forward
         val z1 = DoubleArray(h1Size)
         val a1 = DoubleArray(h1Size)
         for (j in 0 until h1Size) {
             var s = b1[j]
             for (i in 0 until inputSize) s += features[i] * w1[i][j]
-            z1[j] = s
-            a1[j] = act(s)
+            z1[j] = s; a1[j] = act(s)
         }
 
         val z2 = DoubleArray(h2Size)
@@ -183,8 +170,7 @@ class NeuralNet(
         for (k in 0 until h2Size) {
             var s = b2[k]
             for (j in 0 until h1Size) s += a1[j] * w2[j][k]
-            z2[k] = s
-            a2[k] = act(s)
+            z2[k] = s; a2[k] = act(s)
         }
 
         val z3 = DoubleArray(h3Size)
@@ -192,20 +178,12 @@ class NeuralNet(
         for (m in 0 until h3Size) {
             var s = b3[m]
             for (k in 0 until h2Size) s += a2[k] * w3[k][m]
-            z3[m] = s
-            a3[m] = act(s)
+            z3[m] = s; a3[m] = act(s)
         }
 
         var z4 = b4
         for (m in 0 until h3Size) z4 += a3[m] * w4[m]
         val pred = sigmoid(z4)
-
-        // Track smoothed BCE loss
-        val pClip = pred.coerceIn(1e-6, 1.0 - 1e-6)
-        val loss = -(target * kotlin.math.ln(pClip) + (1.0 - target) * kotlin.math.ln(1.0 - pClip))
-        emaLoss = emaLoss * 0.98 + loss * 0.02
-
-        // Backward
         val dz4 = (pred - target).coerceIn(-1.0, 1.0)
 
         val da3 = DoubleArray(h3Size)
@@ -270,23 +248,21 @@ class NeuralNet(
             vb1[j] = beta2 * vb1[j] + (1.0 - beta2) * dz1 * dz1
             b1[j] -= lr * (mb1[j] / bc1) / (sqrt(vb1[j] / bc2) + eps)
         }
-        return pred
     }
 
-    fun getLiveWinRate(): Double {
-        val total = liveWins + liveLosses
-        return if (total == 0) 0.0 else (liveWins.toDouble() / total.toDouble()) * 100.0
+    fun getWinRate(): Double {
+        val total = wins + losses
+        return if (total == 0) 0.0 else (wins.toDouble() / total.toDouble()) * 100.0
     }
 
     fun serialize(): String {
         val obj = JSONObject()
-        obj.put("ver", 33)
+        obj.put("ver", 34)
         obj.put("candles", totalCandlesAnalyzed)
         obj.put("samples", totalSamplesTrained)
         obj.put("pretrained", pretrainCompleted)
-        obj.put("wins", liveWins)
-        obj.put("losses", liveLosses)
-        obj.put("emaLoss", emaLoss)
+        obj.put("wins", wins)
+        obj.put("losses", losses)
         obj.put("adamStep", adamStep)
         obj.put("b4", b4)
         obj.put("b1", JSONArray(b1.toList()))
@@ -308,16 +284,14 @@ class NeuralNet(
         if (jsonStr.isNullOrBlank()) return
         try {
             val obj = JSONObject(jsonStr)
-            if (obj.optInt("ver", 0) != 33) { initWeights(); return }
+            if (obj.optInt("ver", 0) != 34) { initWeights(); return }
             totalCandlesAnalyzed = obj.optInt("candles", 0)
             totalSamplesTrained = obj.optInt("samples", 0)
             pretrainCompleted = obj.optBoolean("pretrained", false)
-            liveWins = obj.optInt("wins", 0)
-            liveLosses = obj.optInt("losses", 0)
-            emaLoss = obj.optDouble("emaLoss", 0.693)
+            wins = obj.optInt("wins", 0)
+            losses = obj.optInt("losses", 0)
             adamStep = obj.optInt("adamStep", 0)
             b4 = obj.optDouble("b4", 0.0)
-
             fun readArr(key: String, dst: DoubleArray) {
                 val arr = obj.getJSONArray(key)
                 for (i in 0 until minOf(dst.size, arr.length())) dst[i] = arr.getDouble(i)
@@ -333,6 +307,34 @@ class NeuralNet(
             readMat("w1", w1); readMat("w2", w2); readMat("w3", w3)
         } catch (_: Exception) {
             initWeights()
+        }
+    }
+
+    fun serializeMemory(): String {
+        val arr = JSONArray()
+        for (m in replayBuffer) {
+            val item = JSONObject()
+            item.put("t", m.target)
+            item.put("f", JSONArray(m.features.toList()))
+            arr.put(item)
+        }
+        return arr.toString()
+    }
+
+    fun deserializeMemory(jsonStr: String?) {
+        if (jsonStr.isNullOrBlank()) return
+        try {
+            val arr = JSONArray(jsonStr)
+            replayBuffer.clear()
+            for (i in 0 until minOf(maxMemorySize, arr.length())) {
+                val item = arr.getJSONObject(i)
+                val fArr = item.getJSONArray("f")
+                if (fArr.length() == inputSize) {
+                    val f = DoubleArray(inputSize) { idx -> fArr.getDouble(idx) }
+                    replayBuffer.addLast(TradeMemory(f, item.getDouble("t")))
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 }

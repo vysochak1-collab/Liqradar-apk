@@ -11,8 +11,8 @@ android {
         applicationId = "com.liqradar.v30"
         minSdk = 26
         targetSdk = 34
-        versionCode = 33
-        versionName = "33.0-Pro-Adam-Charts"
+        versionCode = 34
+        versionName = "31.5-Pro-Neural-800Mem"
     }
 
     buildTypes {

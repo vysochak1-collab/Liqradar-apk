@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LiqRadar v31 Pro Neural</title>
+<style>
+  body { background:#0b0e14; color:#e6edf3; font-family:system-ui,-apple-system,sans-serif; margin:0; padding:12px; }
+  .card { background:#131924; border:1px solid #1f2a3c; border-radius:12px; padding:12px; margin-bottom:12px; }
+  h2 { margin:0 0 8px 0; font-size:16px; color:#00e5ff; display:flex; justify-content:space-between; align-items:center; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+  .stat { background:#0e131c; padding:8px; border-radius:8px; text-align:center; }
+  .stat .lbl { font-size:11px; color:#8b949e; }
+  .stat .val { font-size:15px; font-weight:700; margin-top:2px; }
+  .green { color:#00e676; } .red { color:#ff5252; } .cyan { color:#00e5ff; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { padding:6px 4px; border-bottom:1px solid #1f2a3c; text-align:left; }
+  th { color:#8b949e; font-weight:600; }
+  input { width:100%; box-sizing:border-box; background:#0b0e14; border:1px solid #2b384e; color:#fff; padding:8px; border-radius:8px; margin-bottom:8px; }
+  button { width:100%; background:#00e5ff; color:#000; font-weight:700; border:none; padding:10px; border-radius:8px; cursor:pointer; }
+  .badge { padding:2px 6px; border-radius:6px; font-size:10px; font-weight:700; background:#1f2a3c; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>LiqRadar v31 Pro Neural <span class="badge cyan">6 БІРЖ</span></h2>
+    <div class="grid">
+      <div class="stat"><div class="lbl">ШІ Вибірок</div><div class="val cyan" id="nnSamples">0</div></div>
+      <div class="stat"><div class="lbl">Вінрейт ШІ</div><div class="val green" id="nnWinrate">0%</div></div>
+      <div class="stat"><div class="lbl">Макро / FUD</div><div class="val" id="macroState">OK</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Режим «Полювання на стопи»
+      <input type="checkbox" id="stopHuntToggle" style="width:auto;margin:0;" checked onchange="toggleStopHunt()">
+    </h2>
+    <div style="font-size:12px;color:#8b949e;">Авто-аналіз Binance, Bybit, OKX, Bitget, KuCoin, Gate.io + фоновий News Veto (без спаму).</div>
+  </div>
+
+  <div class="card">
+    <h2>Моніторинг монет (Live Consensus)</h2>
+    <table>
+      <thead><tr><th>Монета</th><th>Ціна</th><th>Біржі</th><th>Статус</th></tr></thead>
+      <tbody id="coinsBody"><tr><td colspan="4">Завантаження даних з 6 бірж...</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Telegram Сповіщення</h2>
+    <input id="tgToken" placeholder="Bot Token (від @BotFather)">
+    <input id="tgChat" placeholder="Chat ID">
+    <button onclick="saveTg()">Зберегти Telegram</button>
+  </div>
+
+<script>
+function loadInit() {
+  if (window.AndroidBridge) {
+    document.getElementById('tgToken').value = AndroidBridge.getTgToken();
+    document.getElementById('tgChat').value = AndroidBridge.getTgChatId();
+  }
+}
+function saveTg() {
+  if (window.AndroidBridge) {
+    AndroidBridge.saveTelegram(document.getElementById('tgToken').value, document.getElementById('tgChat').value);
+    alert('Збережено!');
+  }
+}
+function toggleStopHunt() {
+  if (window.AndroidBridge) {
+    AndroidBridge.setStopHunt(document.getElementById('stopHuntToggle').checked);
+  }
+}
+function refresh() {
+  if (!window.AndroidBridge) return;
+  try {
+    const d = JSON.parse(AndroidBridge.getStatusJson() || '{}');
+    if (d.samples !== undefined) {
+      document.getElementById('nnSamples').innerText = d.samples;
+      document.getElementById('nnWinrate').innerText = (d.winrate || 0).toFixed(1) + '%';
+      const fud = d.fudRisk || 0;
+      const mEl = document.getElementById('macroState');
+      mEl.innerText = fud > 0.65 ? 'FUD VETO' : ('F&G ' + (d.fng || 50));
+      mEl.className = 'val ' + (fud > 0.65 ? 'red' : 'green');
+      document.getElementById('stopHuntToggle').checked = !!d.stopHunt;
+    }
+    if (d.coins && d.coins.length) {
+      let html = '';
+      d.coins.forEach(c => {
+        const cls = c.active === 'LONG' ? 'green' : (c.active === 'SHORT' ? 'red' : '');
+        html += `<tr><td><b>${c.symbol}</b></td><td>${Number(c.price).toFixed(4)}</td><td>${c.exchanges}/6</td><td class="${cls}"><b>${c.active}</b></td></tr>`;
+      });
+      document.getElementById('coinsBody').innerHTML = html;
+    }
+  } catch (e) {}
+}
+loadInit();
+setInterval(refresh, 3000);
+refresh();
+</script>
+</body>
+</html>

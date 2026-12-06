@@ -19,9 +19,6 @@ data class MultiExchangeMTFSnapshot(
     val symbol: String,
     val binanceFuturesPrice: Double,
     val binanceSpotPrice: Double,
-    val bybitPrice: Double,
-    val okxPrice: Double,
-    val bitgetPrice: Double,
     val consensusPrice: Double,
     val maxDivergencePct: Double,
     val spotFuturesSpreadPct: Double,
@@ -50,8 +47,10 @@ object ExchangeClient {
         val bybit = fetchBybitPrice(symbol)
         val okx = fetchOkxPrice(symbol)
         val bitget = fetchBitgetPrice(symbol)
+        val kucoin = fetchKucoinPrice(symbol)
+        val gate = fetchGatePrice(symbol)
 
-        val validPrices = listOfNotNull(binanceFut, bybit, okx, bitget).filter { it > 0.0 }
+        val validPrices = listOfNotNull(binanceFut, bybit, okx, bitget, kucoin, gate).filter { it > 0.0 }
         val consensus = if (validPrices.isNotEmpty()) validPrices.average() else binanceFut
         val maxDiv = if (validPrices.size >= 2 && consensus > 0.0) {
             ((validPrices.max() - validPrices.min()) / consensus) * 100.0
@@ -66,9 +65,6 @@ object ExchangeClient {
             symbol = symbol,
             binanceFuturesPrice = binanceFut,
             binanceSpotPrice = binanceSpot,
-            bybitPrice = bybit ?: 0.0,
-            okxPrice = okx ?: 0.0,
-            bitgetPrice = bitget ?: 0.0,
             consensusPrice = consensus,
             maxDivergencePct = maxDiv,
             spotFuturesSpreadPct = spotSpread,
@@ -160,8 +156,7 @@ object ExchangeClient {
 
     private fun fetchOkxPrice(symbol: String): Double? {
         val base = symbol.removeSuffix("USDT")
-        val instId = "$base-USDT-SWAP"
-        val txt = httpGet("https://www.okx.com/api/v5/market/ticker?instId=$instId") ?: return null
+        val txt = httpGet("https://www.okx.com/api/v5/market/ticker?instId=$base-USDT-SWAP") ?: return null
         return try {
             val data = JSONObject(txt).getJSONArray("data")
             if (data.length() > 0) data.getJSONObject(0).optString("last", "0").toDoubleOrNull() else null
@@ -173,6 +168,23 @@ object ExchangeClient {
         return try {
             val data = JSONObject(txt).getJSONArray("data")
             if (data.length() > 0) data.getJSONObject(0).optString("lastPr", "0").toDoubleOrNull() else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun fetchKucoinPrice(symbol: String): Double? {
+        val base = symbol.removeSuffix("USDT")
+        val txt = httpGet("https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=$base-USDT") ?: return null
+        return try {
+            JSONObject(txt).getJSONObject("data").optString("price", "0").toDoubleOrNull()
+        } catch (_: Exception) { null }
+    }
+
+    private fun fetchGatePrice(symbol: String): Double? {
+        val base = symbol.removeSuffix("USDT")
+        val txt = httpGet("https://api.gateio.ws/api/v4/futures/usdt/tickers?contract=${base}_USDT") ?: return null
+        return try {
+            val arr = JSONArray(txt)
+            if (arr.length() > 0) arr.getJSONObject(0).optString("last", "0").toDoubleOrNull() else null
         } catch (_: Exception) { null }
     }
 
@@ -216,9 +228,9 @@ object ExchangeClient {
         return try {
             val conn = URL(urlStr).openConnection() as HttpURLConnection
             conn.requestMethod = "GET"
-            conn.connectTimeout = 5000
-            conn.readTimeout = 5000
-            conn.setRequestProperty("User-Agent", "LiqRadarPro/33")
+            conn.connectTimeout = 4500
+            conn.readTimeout = 4500
+            conn.setRequestProperty("User-Agent", "LiqRadarPro/31")
             if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null
         } catch (_: Exception) {
             null

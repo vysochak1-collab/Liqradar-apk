@@ -30,41 +30,26 @@ data class CandidateSetup(
 object QuantEngine {
 
     /**
-     * Початкове навчання на ~85 000 свічках (6 монет * [9000 15m + 3600 1h + 1600 4h] = 85 200).
-     * Гарантовано завершується на 100%, навіть якщо на якійсь монеті історія трохи коротша.
+     * Початкове навчання на 85 000 свічках різних таймфреймів (15m, 1h, 4h) по 6 монетах.
      */
-    fun pretrainOn85kCandles(
-        nn: NeuralNet,
-        profiler: StrategyProfiler,
-        onProgress: (processedCandles: Int, pct: Int, stageText: String) -> Unit
-    ) {
-        if (nn.pretrainCompleted) {
-            onProgress(nn.totalCandlesAnalyzed, 100, "Готово! Навчено на ${nn.totalCandlesAnalyzed} свічках (Adam Deep MLP)")
-            return
-        }
+    fun pretrainOn85kCandles(nn: NeuralNet, profiler: StrategyProfiler) {
+        if (nn.pretrainCompleted) return
 
         val plan = listOf(
             Pair("4h", 1600),
             Pair("1h", 3600),
             Pair("15m", 9000)
         )
-        val totalTarget = ExchangeClient.WATCHLIST.size * plan.sumOf { it.second } // 85 200
         var processed = 0
 
         for (symbol in ExchangeClient.WATCHLIST) {
             val loadedMap = mutableMapOf<String, List<Candle>>()
-
             for ((tf, count) in plan) {
-                val pct = ((processed.toDouble() / totalTarget) * 95.0).toInt().coerceIn(0, 95)
-                onProgress(processed, pct, "Завантаження $symbol ($tf)...")
                 val klines = ExchangeClient.fetchDeepHistoryKlines(symbol, tf, count) { batchCount ->
                     processed += batchCount
-                    val p = ((processed.toDouble() / totalTarget) * 95.0).toInt().coerceIn(0, 95)
-                    onProgress(processed, p, "Навчання Adam ШІ: $symbol $tf ($processed / 85 000)")
                 }
                 loadedMap[tf] = klines
             }
-
             val k4h = loadedMap["4h"] ?: emptyList()
             val k1h = loadedMap["1h"] ?: emptyList()
             val k15m = loadedMap["15m"] ?: emptyList()
@@ -76,7 +61,6 @@ object QuantEngine {
 
         nn.totalCandlesAnalyzed = processed
         nn.pretrainCompleted = true
-        onProgress(processed, 100, "Готово! Навчено на $processed свічках + Live-навчання активне")
     }
 
     private fun trainSingleTfHistory(
@@ -206,6 +190,7 @@ object QuantEngine {
         )
         if (candidates.isEmpty()) return null
 
+        // Індивідуальна топова стратегія для цієї монети і цього таймфрейму
         val bestCandidate = candidates.maxByOrNull { cand ->
             val st = profiler.getStat(snap.symbol, tf, cand.strategy)
             val rankBonus = when (profiler.getStrategyRank(snap.symbol, tf, cand.strategy)) {
@@ -240,7 +225,7 @@ object QuantEngine {
         var finalScore = bestCandidate.baseScore
         if (htfAlign > 0.35) finalScore += 8
         if (rank == 1) finalScore += 6
-        if (snap.exchangesOnline >= 3) finalScore += 4
+        if (snap.exchangesOnline >= 4) finalScore += 5
         if (direction == "LONG" && snap.fundingRate < -0.0002) finalScore += 4
         if (direction == "SHORT" && snap.fundingRate > 0.0003) finalScore += 4
 
@@ -322,7 +307,7 @@ object QuantEngine {
         return list
     }
 
-    fun calcTrendBias(klines: List<Candle>): Double {
+    private fun calcTrendBias(klines: List<Candle>): Double {
         if (klines.size < 25) return 0.0
         val closes = klines.map { it.close }
         val ema9 = calcEma(closes, 9)
@@ -333,24 +318,6 @@ object QuantEngine {
         val emaDiff = (ema9 - ema21) / (atr * 1.5)
         val pricePos = (price - ema21) / (atr * 2.0)
         return (emaDiff * 0.6 + pricePos * 0.4).coerceIn(-1.0, 1.0)
-    }
-
-    fun calcVolumeProfilePoc(klines: List<Candle>): Double {
-        if (klines.isEmpty()) return 0.0
-        val minP = klines.minOf { it.low }
-        val maxP = klines.maxOf { it.high }
-        if (maxP <= minP) return klines.last().close
-        val bins = 20
-        val step = (maxP - minP) / bins
-        val volBins = DoubleArray(bins)
-        for (c in klines) {
-            val mid = (c.high + c.low + c.close) / 3.0
-            val idx = ((mid - minP) / step).toInt().coerceIn(0, bins - 1)
-            volBins[idx] += c.volume
-        }
-        var bestIdx = 0
-        for (i in 1 until bins) if (volBins[i] > volBins[bestIdx]) bestIdx = i
-        return minP + (bestIdx + 0.5) * step
     }
 
     private fun calcAlignment(direction: String, tf: String, bias1h: Double, bias4h: Double): Double {
@@ -415,5 +382,23 @@ object QuantEngine {
         }
         if (losses == 0.0) return 100.0
         return 100.0 - (100.0 / (1.0 + gains / losses))
+    }
+
+    private fun calcVolumeProfilePoc(klines: List<Candle>): Double {
+        if (klines.isEmpty()) return 0.0
+        val minP = klines.minOf { it.low }
+        val maxP = klines.maxOf { it.high }
+        if (maxP <= minP) return klines.last().close
+        val bins = 20
+        val step = (maxP - minP) / bins
+        val volBins = DoubleArray(bins)
+        for (c in klines) {
+            val mid = (c.high + c.low + c.close) / 3.0
+            val idx = ((mid - minP) / step).toInt().coerceIn(0, bins - 1)
+            volBins[idx] += c.volume
+        }
+        var bestIdx = 0
+        for (i in 1 until bins) if (volBins[i] > volBins[bestIdx]) bestIdx = i
+        return minP + (bestIdx + 0.5) * step
     }
 }
