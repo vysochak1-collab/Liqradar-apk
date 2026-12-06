@@ -38,10 +38,12 @@ class MainActivity : AppCompatActivity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             cacheMode = WebSettings.LOAD_DEFAULT
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            allowUniversalAccessFromFileURLs = true
         }
         webView.webViewClient = WebViewClient()
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
-        webView.loadUrl("file:///android_asset/liqradar_v32.html")
+        webView.loadUrl("file:///android_asset/liqradar_v33.html")
     }
 
     inner class AndroidBridge {
@@ -52,6 +54,13 @@ class MainActivity : AppCompatActivity() {
         fun saveTelegram(token: String, chatId: String) {
             prefs.tgToken = token
             prefs.tgChatId = chatId
+        }
+
+        @JavascriptInterface
+        fun testTelegram(token: String, chatId: String): Boolean {
+            prefs.tgToken = token
+            prefs.tgChatId = chatId
+            return ExchangeClient.sendTelegram(token, chatId, "✅ <b>LiqRadar v33 Pro</b>: зв'язок з Telegram працює!")
         }
 
         @JavascriptInterface

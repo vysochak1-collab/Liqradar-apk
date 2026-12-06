@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "LiqRadarV32MTF"
+rootProject.name = "LiqRadarV33Pro"
 include(":app")

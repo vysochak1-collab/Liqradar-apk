@@ -5,8 +5,8 @@ import kotlin.math.max
 
 data class TradeSignal(
     val symbol: String,
-    val timeframe: String, // "15m", "1h", "4h"
-    val direction: String, // "LONG" or "SHORT"
+    val timeframe: String,
+    val direction: String,
     val strategy: StrategyType,
     val entryPrice: Double,
     val stopLoss: Double,
@@ -30,34 +30,37 @@ data class CandidateSetup(
 object QuantEngine {
 
     /**
-     * Стартове глибоке навчання нейромережі та індивідуального профайлера стратегій
-     * на 100 000+ історичних свічках (6 монет x [15m, 1h, 4h]).
+     * Початкове навчання на ~85 000 свічках (6 монет * [9000 15m + 3600 1h + 1600 4h] = 85 200).
+     * Гарантовано завершується на 100%, навіть якщо на якійсь монеті історія трохи коротша.
      */
-    fun pretrainOn100kCandles(
+    fun pretrainOn85kCandles(
         nn: NeuralNet,
         profiler: StrategyProfiler,
-        onProgress: (processedCandles: Int, targetCandles: Int, stageText: String) -> Unit
+        onProgress: (processedCandles: Int, pct: Int, stageText: String) -> Unit
     ) {
-        if (nn.pretrainCompleted && nn.totalCandlesAnalyzed >= 95_000) return
+        if (nn.pretrainCompleted) {
+            onProgress(nn.totalCandlesAnalyzed, 100, "Готово! Навчено на ${nn.totalCandlesAnalyzed} свічках (Adam Deep MLP)")
+            return
+        }
 
-        // 6 монет * (10500 [15m] + 4500 [1h] + 1800 [4h]) = 100 800 свічок
         val plan = listOf(
-            Pair("4h", 1800),
-            Pair("1h", 4500),
-            Pair("15m", 10500)
+            Pair("4h", 1600),
+            Pair("1h", 3600),
+            Pair("15m", 9000)
         )
-        val totalTarget = ExchangeClient.WATCHLIST.size * plan.sumOf { it.second }
+        val totalTarget = ExchangeClient.WATCHLIST.size * plan.sumOf { it.second } // 85 200
         var processed = 0
 
         for (symbol in ExchangeClient.WATCHLIST) {
             val loadedMap = mutableMapOf<String, List<Candle>>()
 
-            // Завантажуємо 4h, 1h, 15m для цієї монети
             for ((tf, count) in plan) {
-                onProgress(processed, totalTarget, "Завантаження $symbol ($tf)...")
+                val pct = ((processed.toDouble() / totalTarget) * 95.0).toInt().coerceIn(0, 95)
+                onProgress(processed, pct, "Завантаження $symbol ($tf)...")
                 val klines = ExchangeClient.fetchDeepHistoryKlines(symbol, tf, count) { batchCount ->
                     processed += batchCount
-                    onProgress(processed, totalTarget, "Навчання ШІ: $symbol $tf ($processed/$totalTarget)")
+                    val p = ((processed.toDouble() / totalTarget) * 95.0).toInt().coerceIn(0, 95)
+                    onProgress(processed, p, "Навчання Adam ШІ: $symbol $tf ($processed / 85 000)")
                 }
                 loadedMap[tf] = klines
             }
@@ -66,7 +69,6 @@ object QuantEngine {
             val k1h = loadedMap["1h"] ?: emptyList()
             val k15m = loadedMap["15m"] ?: emptyList()
 
-            // Проганяємо бектест + Backpropagation для кожного таймфрейму з урахуванням старших ТФ
             trainSingleTfHistory(symbol, "4h", k4h, k4h, k4h, nn, profiler)
             trainSingleTfHistory(symbol, "1h", k1h, k1h, k4h, nn, profiler)
             trainSingleTfHistory(symbol, "15m", k15m, k1h, k4h, nn, profiler)
@@ -74,7 +76,7 @@ object QuantEngine {
 
         nn.totalCandlesAnalyzed = processed
         nn.pretrainCompleted = true
-        onProgress(processed, totalTarget, "Готово! Навчено на $processed свічках")
+        onProgress(processed, 100, "Готово! Навчено на $processed свічках + Live-навчання активне")
     }
 
     private fun trainSingleTfHistory(
@@ -91,7 +93,6 @@ object QuantEngine {
         var idx1h = 0
         var idx4h = 0
 
-        // Крокуємо по історії, шукаємо реальні сетапи стратегій та перевіряємо їх на майбутніх свічках
         var i = 35
         while (i < klines.size - 10) {
             val curr = klines[i]
@@ -133,39 +134,25 @@ object QuantEngine {
 
                     if (hitTp || hitSl) {
                         val features = buildFeatureVector(
-                            rsi = rsi,
-                            deltaRatio = deltaRatio,
-                            volRatio = volRatio,
-                            obImbalance = 0.0,
-                            spotSpread = 0.0,
-                            funding = 0.0,
-                            pocDistAtr = (curr.close - poc) / (atr * 3.0),
-                            macroSent = 0.0,
-                            directionSign = if (isLong) 1.0 else -1.0,
-                            stratOrdinal = setup.strategy.ordinal / 3.0,
-                            maxDiv = 0.0,
-                            candleBodyAtr = (curr.close - curr.open) / atr,
-                            tfCode = tfCode,
-                            htf1hBias = htf1hBias,
-                            htf4hBias = htf4hBias,
-                            htfAlign = calcAlignment(setup.direction, tf, htf1hBias, htf4hBias)
+                            rsi, deltaRatio, volRatio, 0.0, 0.0, 0.0,
+                            (curr.close - poc) / (atr * 3.0), 0.0,
+                            if (isLong) 1.0 else -1.0,
+                            setup.strategy.ordinal / 3.0,
+                            0.0, (curr.close - curr.open) / atr,
+                            tfCode, htf1hBias, htf4hBias,
+                            calcAlignment(setup.direction, tf, htf1hBias, htf4hBias)
                         )
-                        nn.trainOnOutcome(features, if (hitTp) 1.0 else 0.0, lr = 0.008, countLive = false)
+                        nn.trainOnOutcome(features, if (hitTp) 1.0 else 0.0, lr = 0.0025, countLive = false)
                         profiler.recordOutcome(symbol, tf, setup.strategy, hitTp)
                     }
                 }
-                i += 3 // Уникаємо дублювання сусідніх свічок одного й того ж руху
+                i += 3
             } else {
                 i++
             }
         }
     }
 
-    /**
-     * Мультитаймфреймовий аналіз монети (15m, 1h, 4h).
-     * Для кожного таймфрейму підбирає найкращу індивідуальну стратегію для цієї монети,
-     * суворо зважаючи на напрямок старших таймфреймів (HTF).
-     */
     fun analyzeMultiTimeframe(
         snap: MultiExchangeMTFSnapshot,
         intel: MarketIntel,
@@ -174,7 +161,6 @@ object QuantEngine {
         stopHuntEnabled: Boolean
     ): List<TradeSignal> {
         val signals = mutableListOf<TradeSignal>()
-
         val bias1h = calcTrendBias(snap.klines1h)
         val bias4h = calcTrendBias(snap.klines4h)
 
@@ -185,18 +171,7 @@ object QuantEngine {
         )
 
         for ((tf, klines, tfCode) in tfMap) {
-            val sig = analyzeTimeframe(
-                snap = snap,
-                tf = tf,
-                tfCode = tfCode,
-                klines = klines,
-                htf1hBias = bias1h,
-                htf4hBias = bias4h,
-                intel = intel,
-                nn = nn,
-                profiler = profiler,
-                stopHuntEnabled = stopHuntEnabled
-            )
+            val sig = analyzeTimeframe(snap, tf, tfCode, klines, bias1h, bias4h, intel, nn, profiler, stopHuntEnabled)
             if (sig != null) signals.add(sig)
         }
         return signals
@@ -226,65 +201,39 @@ object QuantEngine {
         val deltaRatio = if (curr.volume > 0.0) ((2.0 * curr.takerBuyVol - curr.volume) / curr.volume) else 0.0
 
         val candidates = detectCandidates(
-            window = klines.takeLast(31),
-            atr = atr,
-            obImbalance = snap.orderbookImbalance,
-            spotSpread = snap.spotFuturesSpreadPct,
-            htf1hBias = htf1hBias,
-            htf4hBias = htf4hBias,
-            stopHuntEnabled = stopHuntEnabled
+            klines.takeLast(31), atr, snap.orderbookImbalance,
+            snap.spotFuturesSpreadPct, htf1hBias, htf4hBias, stopHuntEnabled
         )
         if (candidates.isEmpty()) return null
 
-        // Індивідуальний вибір найкращої стратегії саме для цієї монети і цього ТФ
         val bestCandidate = candidates.maxByOrNull { cand ->
             val st = profiler.getStat(snap.symbol, tf, cand.strategy)
             val rankBonus = when (profiler.getStrategyRank(snap.symbol, tf, cand.strategy)) {
-                1 -> 15.0
-                2 -> 6.0
-                else -> -8.0
+                1 -> 15.0; 2 -> 6.0; else -> -8.0
             }
             cand.baseScore + rankBonus + (st.winRate - 50.0) * 0.4
         } ?: return null
 
-        // Перевіряємо індивідуальний рейтинг: пропускаємо тільки Топ-1 або Топ-2 стратегію для цієї монети на цьому ТФ
         val rank = profiler.getStrategyRank(snap.symbol, tf, bestCandidate.strategy)
         val stratStat = profiler.getStat(snap.symbol, tf, bestCandidate.strategy)
         if (rank > 2 && stratStat.total >= 10) return null
 
         val direction = bestCandidate.direction
-
-        // Суворий контроль старших таймфреймів (HTF Alignment)
         val htfAlign = calcAlignment(direction, tf, htf1hBias, htf4hBias)
-        // Якщо торгуємо проти сильного старшого тренду — дозволяємо ТІЛЬКИ Stop-Hunt Sweep, усе інше блокуємо
-        if (htfAlign < -0.35 && bestCandidate.strategy != StrategyType.STOP_HUNT) {
-            return null
-        }
-
-        // Фоновий FUD Veto
+        if (htfAlign < -0.35 && bestCandidate.strategy != StrategyType.STOP_HUNT) return null
         if (direction == "LONG" && intel.fudRiskScore > 0.65) return null
 
         val features = buildFeatureVector(
-            rsi = rsi,
-            deltaRatio = deltaRatio,
-            volRatio = volRatio,
-            obImbalance = snap.orderbookImbalance,
-            spotSpread = snap.spotFuturesSpreadPct,
-            funding = snap.fundingRate,
-            pocDistAtr = (curr.close - poc) / (atr * 3.0),
-            macroSent = intel.macroSentiment,
-            directionSign = if (direction == "LONG") 1.0 else -1.0,
-            stratOrdinal = bestCandidate.strategy.ordinal / 3.0,
-            maxDiv = snap.maxDivergencePct,
-            candleBodyAtr = (curr.close - curr.open) / atr,
-            tfCode = tfCode,
-            htf1hBias = htf1hBias,
-            htf4hBias = htf4hBias,
-            htfAlign = htfAlign
+            rsi, deltaRatio, volRatio, snap.orderbookImbalance,
+            snap.spotFuturesSpreadPct, snap.fundingRate,
+            (curr.close - poc) / (atr * 3.0), intel.macroSentiment,
+            if (direction == "LONG") 1.0 else -1.0,
+            bestCandidate.strategy.ordinal / 3.0,
+            snap.maxDivergencePct, (curr.close - curr.open) / atr,
+            tfCode, htf1hBias, htf4hBias, htfAlign
         )
 
         val nnProb = nn.predict(features)
-        // Вищий поріг для контртренду, стандартний (58%) для угод по старшому тренду
         val minProb = if (htfAlign < 0.0) 0.68 else 0.58
         if (nnProb < minProb) return null
 
@@ -344,7 +293,6 @@ object QuantEngine {
         val recentLow = window.dropLast(1).takeLast(15).minOf { it.low }
         val recentHigh = window.dropLast(1).takeLast(15).maxOf { it.high }
 
-        // 1. Stop-Hunt Sweep (збір ліквідності + викуп)
         if (stopHuntEnabled) {
             if (curr.low < recentLow && curr.close > recentLow && volRatio > 1.35 && deltaRatio > 0.08) {
                 list.add(CandidateSetup(StrategyType.STOP_HUNT, "LONG", 84))
@@ -353,31 +301,24 @@ object QuantEngine {
                 list.add(CandidateSetup(StrategyType.STOP_HUNT, "SHORT", 84))
             }
         }
-
-        // 2. Volume Profile POC + Orderflow
         if (abs(curr.close - poc) / curr.close < 0.0045 && deltaRatio > 0.14 && obImbalance >= -0.05 && rsi < 58.0) {
             list.add(CandidateSetup(StrategyType.POC_ORDERFLOW, "LONG", 78))
         }
         if (abs(curr.close - poc) / curr.close < 0.0045 && deltaRatio < -0.14 && obImbalance <= 0.05 && rsi > 42.0) {
             list.add(CandidateSetup(StrategyType.POC_ORDERFLOW, "SHORT", 78))
         }
-
-        // 3. Impulse Breakout
         if (curr.close > recentHigh && volRatio > 1.55 && deltaRatio > 0.20 && spotSpread > -0.06) {
             list.add(CandidateSetup(StrategyType.IMPULSE_BREAKOUT, "LONG", 76))
         }
         if (curr.close < recentLow && volRatio > 1.55 && deltaRatio < -0.20 && spotSpread < 0.06) {
             list.add(CandidateSetup(StrategyType.IMPULSE_BREAKOUT, "SHORT", 76))
         }
-
-        // 4. MTF Trend Pullback (відкат до EMA20 строго по старшому тренду)
         if (htf4hBias > 0.2 && htf1hBias > 0.1 && curr.low <= ema20 && curr.close > ema20 && deltaRatio > 0.05 && rsi in 40.0..60.0) {
             list.add(CandidateSetup(StrategyType.MTF_PULLBACK, "LONG", 82))
         }
         if (htf4hBias < -0.2 && htf1hBias < -0.1 && curr.high >= ema20 && curr.close < ema20 && deltaRatio < -0.05 && rsi in 40.0..60.0) {
             list.add(CandidateSetup(StrategyType.MTF_PULLBACK, "SHORT", 82))
         }
-
         return list
     }
 
@@ -394,6 +335,24 @@ object QuantEngine {
         return (emaDiff * 0.6 + pricePos * 0.4).coerceIn(-1.0, 1.0)
     }
 
+    fun calcVolumeProfilePoc(klines: List<Candle>): Double {
+        if (klines.isEmpty()) return 0.0
+        val minP = klines.minOf { it.low }
+        val maxP = klines.maxOf { it.high }
+        if (maxP <= minP) return klines.last().close
+        val bins = 20
+        val step = (maxP - minP) / bins
+        val volBins = DoubleArray(bins)
+        for (c in klines) {
+            val mid = (c.high + c.low + c.close) / 3.0
+            val idx = ((mid - minP) / step).toInt().coerceIn(0, bins - 1)
+            volBins[idx] += c.volume
+        }
+        var bestIdx = 0
+        for (i in 1 until bins) if (volBins[i] > volBins[bestIdx]) bestIdx = i
+        return minP + (bestIdx + 0.5) * step
+    }
+
     private fun calcAlignment(direction: String, tf: String, bias1h: Double, bias4h: Double): Double {
         val dirSign = if (direction == "LONG") 1.0 else -1.0
         return when (tf) {
@@ -404,22 +363,10 @@ object QuantEngine {
     }
 
     private fun buildFeatureVector(
-        rsi: Double,
-        deltaRatio: Double,
-        volRatio: Double,
-        obImbalance: Double,
-        spotSpread: Double,
-        funding: Double,
-        pocDistAtr: Double,
-        macroSent: Double,
-        directionSign: Double,
-        stratOrdinal: Double,
-        maxDiv: Double,
-        candleBodyAtr: Double,
-        tfCode: Double,
-        htf1hBias: Double,
-        htf4hBias: Double,
-        htfAlign: Double
+        rsi: Double, deltaRatio: Double, volRatio: Double, obImbalance: Double,
+        spotSpread: Double, funding: Double, pocDistAtr: Double, macroSent: Double,
+        directionSign: Double, stratOrdinal: Double, maxDiv: Double, candleBodyAtr: Double,
+        tfCode: Double, htf1hBias: Double, htf4hBias: Double, htfAlign: Double
     ): DoubleArray {
         return doubleArrayOf(
             ((rsi - 50.0) / 50.0).coerceIn(-1.0, 1.0),
@@ -445,9 +392,7 @@ object QuantEngine {
         if (values.isEmpty()) return 0.0
         val k = 2.0 / (period + 1.0)
         var ema = values.first()
-        for (i in 1 until values.size) {
-            ema = values[i] * k + ema * (1.0 - k)
-        }
+        for (i in 1 until values.size) ema = values[i] * k + ema * (1.0 - k)
         return ema
     }
 
@@ -455,43 +400,20 @@ object QuantEngine {
         if (klines.size <= period) return 0.0
         var sum = 0.0
         for (i in klines.size - period until klines.size) {
-            val c = klines[i]
-            val p = klines[i - 1]
-            val tr = max(c.high - c.low, max(abs(c.high - p.close), abs(c.low - p.close)))
-            sum += tr
+            val c = klines[i]; val p = klines[i - 1]
+            sum += max(c.high - c.low, max(abs(c.high - p.close), abs(c.low - p.close)))
         }
         return sum / period
     }
 
     private fun calcRsi(klines: List<Candle>, period: Int): Double {
         if (klines.size <= period) return 50.0
-        var gains = 0.0
-        var losses = 0.0
+        var gains = 0.0; var losses = 0.0
         for (i in klines.size - period until klines.size) {
             val diff = klines[i].close - klines[i - 1].close
             if (diff > 0) gains += diff else losses -= diff
         }
         if (losses == 0.0) return 100.0
-        val rs = gains / losses
-        return 100.0 - (100.0 / (1.0 + rs))
-    }
-
-    private fun calcVolumeProfilePoc(klines: List<Candle>): Double {
-        val minP = klines.minOf { it.low }
-        val maxP = klines.maxOf { it.high }
-        if (maxP <= minP) return klines.last().close
-        val bins = 20
-        val step = (maxP - minP) / bins
-        val volBins = DoubleArray(bins)
-        for (c in klines) {
-            val mid = (c.high + c.low + c.close) / 3.0
-            val idx = ((mid - minP) / step).toInt().coerceIn(0, bins - 1)
-            volBins[idx] += c.volume
-        }
-        var bestIdx = 0
-        for (i in 1 until bins) {
-            if (volBins[i] > volBins[bestIdx]) bestIdx = i
-        }
-        return minP + (bestIdx + 0.5) * step
+        return 100.0 - (100.0 / (1.0 + gains / losses))
     }
 }

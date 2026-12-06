@@ -82,10 +82,6 @@ object ExchangeClient {
         )
     }
 
-    /**
-     * Завантажує глибоку історію свічок пакетами по 1500 шт (пагінація назад у часі)
-     * для стартового навчання нейромережі на 100 000 свічках.
-     */
     fun fetchDeepHistoryKlines(
         symbol: String,
         interval: String,
@@ -101,13 +97,13 @@ object ExchangeClient {
             val batch = fetchBinanceKlines(symbol, interval, batchSize, endTime)
             if (batch.isEmpty()) break
 
-            result.addAll(0, batch) // Додаємо на початок для хронологічного порядку
+            result.addAll(0, batch)
             onBatchLoaded(batch.size)
             remaining -= batch.size
             if (batch.size < batchSize) break
 
             endTime = batch.first().openTime - 1L
-            try { Thread.sleep(110) } catch (_: Exception) {}
+            try { Thread.sleep(100) } catch (_: Exception) {}
         }
         return result
     }
@@ -220,12 +216,10 @@ object ExchangeClient {
         return try {
             val conn = URL(urlStr).openConnection() as HttpURLConnection
             conn.requestMethod = "GET"
-            conn.connectTimeout = 6000
-            conn.readTimeout = 6000
-            conn.setRequestProperty("User-Agent", "LiqRadarPro/32")
-            if (conn.responseCode == 200) {
-                conn.inputStream.bufferedReader().use { it.readText() }
-            } else null
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
+            conn.setRequestProperty("User-Agent", "LiqRadarPro/33")
+            if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null
         } catch (_: Exception) {
             null
         }

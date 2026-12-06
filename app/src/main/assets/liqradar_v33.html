@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>LiqRadar v33 Pro Neural</title>
+<style>
+  :root {
+    --bg: #080c12; --card: #101622; --border: #1d283a;
+    --cyan: #00e5ff; --green: #00e676; --red: #ff5252; --amber: #ffd54f; --muted: #8b949e;
+  }
+  * { box-sizing: border-box; }
+  body { background: var(--bg); color: #e6edf3; font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 10px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 11px; margin-bottom: 10px; }
+  .header-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .title { font-size: 15px; font-weight: 800; color: var(--cyan); letter-spacing: 0.3px; }
+  .live-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700; padding: 3px 8px; border-radius: 99px; background: #0d261c; color: var(--green); border: 1px solid #164e36; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.25; } }
+
+  .coin-tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 6px; }
+  .tab { flex: 0 0 auto; background: #0c111a; border: 1px solid var(--border); color: #b0bec5; padding: 6px 10px; border-radius: 8px; font-size: 12px; font-weight: 700; cursor: pointer; }
+  .tab.active { background: #132c3d; border-color: var(--cyan); color: var(--cyan); }
+
+  .tf-row-btns { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .tf-group { display: flex; gap: 5px; }
+  .tf-btn { background: #0c111a; border: 1px solid var(--border); color: var(--muted); padding: 4px 9px; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer; }
+  .tf-btn.active { background: var(--cyan); color: #000; border-color: var(--cyan); }
+
+  .price-big { font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .ex-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-bottom: 8px; }
+  .ex-box { background: #0b1018; border: 1px solid #192334; border-radius: 7px; padding: 5px; text-align: center; }
+  .ex-box .lbl { font-size: 9px; color: var(--muted); text-transform: uppercase; }
+  .ex-box .val { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+
+  #chartWrap { position: relative; width: 100%; height: 220px; background: #070b11; border: 1px solid #1a2436; border-radius: 9px; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+
+  .ob-bar-wrap { margin-top: 8px; }
+  .ob-labels { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-bottom: 3px; }
+  .ob-bar { height: 7px; border-radius: 5px; background: var(--red); overflow: hidden; }
+  .ob-bid { height: 100%; background: var(--green); width: 50%; transition: width 0.3s; }
+
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .stat { background: #0b1018; padding: 7px; border-radius: 8px; text-align: center; border: 1px solid #192334; }
+  .stat .lbl { font-size: 10px; color: var(--muted); }
+  .stat .val { font-size: 13px; font-weight: 800; margin-top: 2px; }
+
+  .bar-bg { background: #080c12; border-radius: 6px; height: 8px; overflow: hidden; margin-top: 6px; border: 1px solid #1a2436; }
+  .bar-fill { background: linear-gradient(90deg, var(--cyan), var(--green)); height: 100%; width: 0%; transition: width 0.4s; }
+
+  .coin-card { background: #0b1018; border: 1px solid #1a2436; border-radius: 9px; padding: 9px; margin-bottom: 7px; }
+  .coin-head { display: flex; justify-content: space-between; font-size: 13px; font-weight: 700; margin-bottom: 5px; }
+  .kv { display: flex; justify-content: space-between; font-size: 11px; color: #b0bec5; margin-top: 2px; }
+  .badge { padding: 2px 6px; border-radius: 5px; font-size: 10px; font-weight: 700; background: #1a2436; }
+  .green { color: var(--green); } .red { color: var(--red); } .cyan { color: var(--cyan); } .amber { color: var(--amber); }
+
+  .log-item { font-size: 11px; padding: 6px; border-bottom: 1px solid #192334; display: flex; justify-content: space-between; align-items: center; }
+  .log-item:last-child { border-bottom: none; }
+
+  input { width: 100%; background: #080c12; border: 1px solid #26354d; color: #fff; padding: 8px; border-radius: 8px; margin-bottom: 7px; font-size: 13px; }
+  .btn-row { display: flex; gap: 8px; }
+  button { flex: 1; background: var(--cyan); color: #000; font-weight: 800; border: none; padding: 9px; border-radius: 8px; cursor: pointer; font-size: 12px; }
+  button.sec { background: #1c293d; color: #e6edf3; }
+</style>
+</head>
+<body>
+
+  <!-- LIVE CHART & 4-EXCHANGE TERMINAL -->
+  <div class="card">
+    <div class="header-row">
+      <div class="title">LiqRadar v33 PRO</div>
+      <div class="live-pill"><span class="dot"></span><span id="wsState">LIVE WS</span></div>
+    </div>
+
+    <div class="coin-tabs" id="coinTabs"></div>
+
+    <div class="tf-row-btns">
+      <div>
+        <div class="price-big cyan" id="livePrice">---</div>
+        <div style="font-size:10px;color:#8b949e;" id="spreadLine">Spot Spread: --- | Funding: ---</div>
+      </div>
+      <div class="tf-group">
+        <button class="tf-btn active" onclick="setTf('15m', this)">15m</button>
+        <button class="tf-btn" onclick="setTf('1h', this)">1h</button>
+        <button class="tf-btn" onclick="setTf('4h', this)">4h</button>
+      </div>
+    </div>
+
+    <div class="ex-strip">
+      <div class="ex-box"><div class="lbl">Binance</div><div class="val cyan" id="exBin">-</div></div>
+      <div class="ex-box"><div class="lbl">Bybit</div><div class="val" id="exByb">-</div></div>
+      <div class="ex-box"><div class="lbl">OKX</div><div class="val" id="exOkx">-</div></div>
+      <div class="ex-box"><div class="lbl">Bitget</div><div class="val" id="exBit">-</div></div>
+    </div>
+
+    <div id="chartWrap"><canvas id="candleChart"></canvas></div>
+
+    <div class="ob-bar-wrap">
+      <div class="ob-labels">
+        <span class="green" id="bidLbl">BIDS 50%</span>
+        <span class="amber" id="pocLbl">POC: ---</span>
+        <span class="red" id="askLbl">ASKS 50%</span>
+      </div>
+      <div class="ob-bar"><div class="ob-bid" id="obBidFill"></div></div>
+    </div>
+  </div>
+
+  <!-- PROFESSIONAL ADAM NEURAL NETWORK STATUS -->
+  <div class="card">
+    <div class="header-row">
+      <div class="title">Adam Deep Neural (16-32-16-8-1)</div>
+      <span class="badge cyan" id="lossBadge">Loss: 0.69</span>
+    </div>
+    <div class="grid3">
+      <div class="stat"><div class="lbl">Свічок ШІ</div><div class="val cyan" id="nnCandles">0</div></div>
+      <div class="stat"><div class="lbl">ШІ Прикладів</div><div class="val amber" id="nnSamples">0</div></div>
+      <div class="stat"><div class="lbl">Макро / FUD</div><div class="val" id="macroState">OK</div></div>
+    </div>
+    <div style="font-size:11px;color:#8b949e;margin-top:7px;" id="pretrainText">Підготовка стартового навчання (85 000 свічок)...</div>
+    <div class="bar-bg"><div class="bar-fill" id="pretrainBar"></div></div>
+  </div>
+
+  <!-- STOP HUNT TOGGLE -->
+  <div class="card">
+    <div class="header-row" style="margin-bottom:2px;">
+      <div class="title" style="font-size:13px;">Режим «Полювання на стопи» (Stop-Hunt)</div>
+      <input type="checkbox" id="stopHuntToggle" style="width:18px;height:18px;margin:0;" checked onchange="toggleStopHunt()">
+    </div>
+    <div style="font-size:11px;color:#8b949e;">Індивідуальний підбір стратегій для кожної монети і ТФ (15m/1h/4h) + фільтр старшого тренду + тихий News Veto.</div>
+  </div>
+
+  <!-- LIVE REAL-TIME LEARNING JOURNAL -->
+  <div class="card">
+    <div class="header-row">
+      <div class="title" style="font-size:13px;">Журнал реального навчання ШІ (Live TP/SL)</div>
+      <span class="badge green" id="liveWrBadge">Live WR: 0%</span>
+    </div>
+    <div id="learningLogBox"><div style="font-size:11px;color:#8b949e;">Записи з'являться автоматично після закриття перших Live-сигналів по TP або SL.</div></div>
+  </div>
+
+  <!-- INDIVIDUAL MTF STRATEGIES -->
+  <div class="card">
+    <div class="header-row">
+      <div class="title" style="font-size:13px;">Індивідуальні стратегії (Live MTF)</div>
+    </div>
+    <div id="coinsContainer"><div style="font-size:11px;color:#8b949e;">Завантаження профілів стратегій...</div></div>
+  </div>
+
+  <!-- TELEGRAM SETTINGS -->
+  <div class="card">
+    <div class="header-row"><div class="title" style="font-size:13px;">Telegram Сповіщення</div></div>
+    <input id="tgToken" placeholder="Bot Token (від @BotFather)">
+    <input id="tgChat" placeholder="Chat ID">
+    <div class="btn-row">
+      <button onclick="saveTg()">Зберегти</button>
+      <button class="sec" onclick="testTg()">Тест Telegram</button>
+    </div>
+  </div>
+
+<script>
+const COINS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'ZECUSDT', 'HBARUSDT'];
+let selectedCoin = 'BTCUSDT';
+let selectedTf = '15m';
+let chartCandles = [];
+let wsBinance = null;
+let wsBybit = null;
+let lastBackendData = {};
+let liveWsPrices = { binance: 0, bybit: 0 };
+
+function initTabs() {
+  const wrap = document.getElementById('coinTabs');
+  wrap.innerHTML = COINS.map(c =>
+    `<div class="tab ${c===selectedCoin?'active':''}" onclick="selectCoin('${c}')">${c.replace('USDT','')}</div>`
+  ).join('');
+}
+
+function selectCoin(sym) {
+  selectedCoin = sym;
+  liveWsPrices = { binance: 0, bybit: 0 };
+  initTabs();
+  loadChartHistory();
+  connectLiveWS();
+  renderFromBackend();
+}
+
+function setTf(tf, el) {
+  selectedTf = tf;
+  document.querySelectorAll('.tf-btn').forEach(b => b.classList.remove('active'));
+  el.classList.add('active');
+  loadChartHistory();
+  connectLiveWS();
+}
+
+async function loadChartHistory() {
+  try {
+    const r = await fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${selectedCoin}&interval=${selectedTf}&limit=60`);
+    const arr = await r.json();
+    chartCandles = arr.map(k => ({
+      t: k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5]
+    }));
+    drawChart();
+  } catch (e) {}
+}
+
+function connectLiveWS() {
+  if (wsBinance) { try { wsBinance.close(); } catch(e){} }
+  if (wsBybit) { try { wsBybit.close(); } catch(e){} }
+
+  const symLow = selectedCoin.toLowerCase();
+  try {
+    wsBinance = new WebSocket(`wss://fstream.binance.com/stream?streams=${symLow}@kline_${selectedTf}/${symLow}@bookTicker`);
+    wsBinance.onopen = () => { document.getElementById('wsState').innerText = 'LIVE WS'; };
+    wsBinance.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.stream && msg.stream.includes('@kline_')) {
+        const k = msg.data.k;
+        const c = { t: k.t, o: +k.o, h: +k.h, l: +k.l, c: +k.c, v: +k.v };
+        liveWsPrices.binance = c.c;
+        document.getElementById('livePrice').innerText = fmtP(c.c);
+        document.getElementById('exBin').innerText = fmtP(c.c);
+        if (chartCandles.length) {
+          const last = chartCandles[chartCandles.length - 1];
+          if (last.t === c.t) chartCandles[chartCandles.length - 1] = c;
+          else { chartCandles.push(c); if (chartCandles.length > 65) chartCandles.shift(); }
+          drawChart();
+        }
+      }
+    };
+  } catch (e) {}
+
+  try {
+    wsBybit = new WebSocket('wss://stream.bybit.com/v5/public/linear');
+    wsBybit.onopen = () => {
+      wsBybit.send(JSON.stringify({ op: 'subscribe', args: [`tickers.${selectedCoin}`] }));
+    };
+    wsBybit.onmessage = (ev) => {
+      const d = JSON.parse(ev.data);
+      if (d.data && d.data.lastPrice) {
+        liveWsPrices.bybit = +d.data.lastPrice;
+        document.getElementById('exByb').innerText = fmtP(liveWsPrices.bybit);
+      }
+    };
+  } catch (e) {}
+}
+
+function fmtP(p) {
+  if (!p || isNaN(p)) return '-';
+  return p >= 1000 ? p.toFixed(2) : (p >= 1 ? p.toFixed(3) : p.toFixed(5));
+}
+
+function calcEmaArr(candles, period) {
+  const k = 2 / (period + 1);
+  let ema = candles[0].c;
+  return candles.map((c, i) => {
+    ema = i === 0 ? c.c : c.c * k + ema * (1 - k);
+    return ema;
+  });
+}
+
+function calcPoc(candles) {
+  if (!candles.length) return 0;
+  let minP = Math.min(...candles.map(c => c.l));
+  let maxP = Math.max(...candles.map(c => c.h));
+  if (maxP <= minP) return candles[candles.length-1].c;
+  const bins = 20, step = (maxP - minP) / bins;
+  const vol = new Array(bins).fill(0);
+  candles.forEach(c => {
+    const mid = (c.h + c.l + c.c) / 3;
+    const idx = Math.max(0, Math.min(bins - 1, Math.floor((mid - minP) / step)));
+    vol[idx] += c.v;
+  });
+  let best = 0;
+  for (let i = 1; i < bins; i++) if (vol[i] > vol[best]) best = i;
+  return minP + (best + 0.5) * step;
+}
+
+function drawChart() {
+  const canvas = document.getElementById('candleChart');
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h || !chartCandles.length) return;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+
+  ctx.fillStyle = '#070b11';
+  ctx.fillRect(0, 0, w, h);
+
+  const padTop = 14, padBot = 24, padRight = 54, padLeft = 6;
+  const cw = w - padRight - padLeft;
+  const ch = h - padTop - padBot;
+
+  let minP = Math.min(...chartCandles.map(c => c.l));
+  let maxP = Math.max(...chartCandles.map(c => c.h));
+  const range = (maxP - minP) || 1;
+  minP -= range * 0.06; maxP += range * 0.06;
+  const yOf = p => padTop + ch - ((p - minP) / (maxP - minP)) * ch;
+
+  // Grid
+  ctx.strokeStyle = '#141d2b'; ctx.lineWidth = 1;
+  ctx.font = '10px system-ui'; ctx.fillStyle = '#6e7c8c';
+  for (let i = 0; i <= 4; i++) {
+    const y = padTop + (ch / 4) * i;
+    const p = maxP - ((maxP - minP) / 4) * i;
+    ctx.beginPath(); ctx.moveTo(padLeft, y); ctx.lineTo(w - padRight, y); ctx.stroke();
+    ctx.fillText(fmtP(p), w - padRight + 4, y + 3);
+  }
+
+  // POC Line
+  const poc = calcPoc(chartCandles);
+  document.getElementById('pocLbl').innerText = 'POC: ' + fmtP(poc);
+  const yPoc = yOf(poc);
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = '#ffd54f';
+  ctx.beginPath(); ctx.moveTo(padLeft, yPoc); ctx.lineTo(w - padRight, yPoc); ctx.stroke();
+  ctx.restore();
+
+  // Active signal TP/SL lines if present
+  const sigs = (lastBackendData.activeSignals || []).filter(s => s.symbol === selectedCoin && s.tf === selectedTf);
+  if (sigs.length) {
+    const s = sigs[0];
+    [[s.tp1, '#00e676', 'TP'], [s.sl, '#ff5252', 'SL']].forEach(([val, col, lbl]) => {
+      if (val >= minP && val <= maxP) {
+        const yy = yOf(val);
+        ctx.strokeStyle = col; ctx.beginPath(); ctx.moveTo(padLeft, yy); ctx.lineTo(w - padRight, yy); ctx.stroke();
+        ctx.fillStyle = col; ctx.fillText(lbl, padLeft + 4, yy - 3);
+      }
+    });
+  }
+
+  // Candles
+  const stepX = cw / chartCandles.length;
+  const bodyW = Math.max(2, stepX * 0.65);
+  chartCandles.forEach((c, i) => {
+    const x = padLeft + i * stepX + stepX / 2;
+    const isUp = c.c >= c.o;
+    ctx.strokeStyle = isUp ? '#00e676' : '#ff5252';
+    ctx.fillStyle = isUp ? '#00e676' : '#ff5252';
+    ctx.beginPath(); ctx.moveTo(x, yOf(c.h)); ctx.lineTo(x, yOf(c.l)); ctx.stroke();
+    const yO = yOf(c.o), yC = yOf(c.c);
+    ctx.fillRect(x - bodyW / 2, Math.min(yO, yC), bodyW, Math.max(1.5, Math.abs(yC - yO)));
+  });
+
+  // EMA 20
+  const ema = calcEmaArr(chartCandles, 20);
+  ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ema.forEach((val, i) => {
+    const x = padLeft + i * stepX + stepX / 2;
+    const y = yOf(val);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+function loadInit() {
+  initTabs();
+  loadChartHistory();
+  connectLiveWS();
+  if (window.AndroidBridge) {
+    document.getElementById('tgToken').value = AndroidBridge.getTgToken();
+    document.getElementById('tgChat').value = AndroidBridge.getTgChatId();
+  }
+}
+
+function saveTg() {
+  if (window.AndroidBridge) {
+    AndroidBridge.saveTelegram(document.getElementById('tgToken').value, document.getElementById('tgChat').value);
+    alert('Збережено!');
+  }
+}
+
+function testTg() {
+  if (window.AndroidBridge) {
+    const ok = AndroidBridge.testTelegram(document.getElementById('tgToken').value, document.getElementById('tgChat').value);
+    alert(ok ? 'Тестове повідомлення надіслано!' : 'Помилка відправки. Перевір Token та Chat ID.');
+  }
+}
+
+function toggleStopHunt() {
+  if (window.AndroidBridge) {
+    AndroidBridge.setStopHunt(document.getElementById('stopHuntToggle').checked);
+  }
+}
+
+function renderFromBackend() {
+  const d = lastBackendData;
+  if (!d || d.pretrainPct === undefined) return;
+
+  document.getElementById('nnCandles').innerText = (d.candlesAnalyzed || 0).toLocaleString();
+  document.getElementById('nnSamples').innerText = (d.samples || 0).toLocaleString();
+  document.getElementById('pretrainText').innerText = d.pretrainStage || '';
+  document.getElementById('pretrainBar').style.width = (d.pretrainPct || 0) + '%';
+  document.getElementById('lossBadge').innerText = 'Loss: ' + (d.emaLoss || 0.69).toFixed(3);
+  document.getElementById('liveWrBadge').innerText = `Live WR: ${(d.winrate || 0).toFixed(1)}% (${d.liveWins||0}W/${d.liveLosses||0}L)`;
+
+  const fud = d.fudRisk || 0;
+  const mEl = document.getElementById('macroState');
+  mEl.innerText = fud > 0.65 ? 'FUD VETO' : ('F&G ' + (d.fng || 50));
+  mEl.className = 'val ' + (fud > 0.65 ? 'red' : 'green');
+  document.getElementById('stopHuntToggle').checked = !!d.stopHunt;
+
+  // Selected coin 4-exchange details
+  const curCoin = (d.coins || []).find(c => c.symbol === selectedCoin);
+  if (curCoin) {
+    if (!liveWsPrices.binance) document.getElementById('exBin').innerText = fmtP(curCoin.binanceFut);
+    if (!liveWsPrices.bybit) document.getElementById('exByb').innerText = fmtP(curCoin.bybit);
+    document.getElementById('exOkx').innerText = fmtP(curCoin.okx);
+    document.getElementById('exBit').innerText = fmtP(curCoin.bitget);
+    if (!liveWsPrices.binance) document.getElementById('livePrice').innerText = fmtP(curCoin.price);
+    document.getElementById('spreadLine').innerText =
+      `Spot Spread: ${(curCoin.spread||0).toFixed(3)}% | Funding: ${(curCoin.funding||0).toFixed(4)}%`;
+
+    const bidPct = Math.round(((curCoin.obImb || 0) + 1) * 50);
+    document.getElementById('bidLbl').innerText = `BIDS ${bidPct}%`;
+    document.getElementById('askLbl').innerText = `ASKS ${100 - bidPct}%`;
+    document.getElementById('obBidFill').style.width = bidPct + '%';
+  }
+
+  // Learning log
+  const logBox = document.getElementById('learningLogBox');
+  if (d.learningLog && d.learningLog.length) {
+    logBox.innerHTML = d.learningLog.slice(0, 8).map(r => {
+      const cls = r.outcome.includes('WIN') ? 'green' : 'red';
+      return `<div class="log-item">
+        <div><b>${r.symbol} [${r.tf}] ${r.dir}</b><div style="font-size:10px;color:#8b949e;">${r.time} • ${r.strat}</div></div>
+        <div style="text-align:right;"><b class="${cls}">${r.outcome}</b><div style="font-size:10px;color:#8b949e;">ШІ: ${Number(r.before).toFixed(0)}% → ${Number(r.after).toFixed(0)}%</div></div>
+      </div>`;
+    }).join('');
+  }
+
+  // Individual MTF strategies list
+  if (d.coins && d.coins.length) {
+    document.getElementById('coinsContainer').innerHTML = d.coins.map(c => {
+      const hCls = c.htf4h === 'BULL' ? 'green' : (c.htf4h === 'BEAR' ? 'red' : 'amber');
+      return `<div class="coin-card" onclick="selectCoin('${c.symbol}')">
+        <div class="coin-head">
+          <span>${c.symbol} <span class="badge ${hCls}">4H: ${c.htf4h}</span></span>
+          <span class="cyan">${fmtP(c.price)} (${c.exchanges}/4)</span>
+        </div>
+        <div class="kv"><span>15m Топ:</span><b>${c.best15m}</b></div>
+        <div class="kv"><span>1h Топ:</span><b>${c.best1h}</b></div>
+        <div class="kv"><span>4h Топ:</span><b>${c.best4h}</b></div>
+        <div class="kv"><span>Статус:</span><b class="green">${c.active}</b></div>
+      </div>`;
+    }).join('');
+  }
+}
+
+function pollBackend() {
+  if (!window.AndroidBridge) return;
+  try {
+    lastBackendData = JSON.parse(AndroidBridge.getStatusJson() || '{}');
+    renderFromBackend();
+  } catch (e) {}
+}
+
+loadInit();
+setInterval(pollBackend, 2500);
+pollBackend();
+</script>
+</body>
+</html>

@@ -6,9 +6,9 @@ import java.net.URL
 
 data class MarketIntel(
     val fearGreedIndex: Int,
-    val macroSentiment: Double,   // -1.0 .. +1.0
-    val fudRiskScore: Double,     // 0.0 .. 1.0
-    val pumpHypeScore: Double,    // 0.0 .. 1.0
+    val macroSentiment: Double,
+    val fudRiskScore: Double,
+    val pumpHypeScore: Double,
     val lastUpdatedMs: Long
 )
 
@@ -62,9 +62,7 @@ object NewsSentimentEngine {
                 if (negativeTriggers.any { title.contains(it) }) negHits++
                 if (positiveTriggers.any { title.contains(it) }) posHits++
             }
-            val fud = (negHits.toDouble() / 6.0).coerceIn(0.0, 1.0)
-            val hype = (posHits.toDouble() / 6.0).coerceIn(0.0, 1.0)
-            Pair(fud, hype)
+            Pair((negHits.toDouble() / 6.0).coerceIn(0.0, 1.0), (posHits.toDouble() / 6.0).coerceIn(0.0, 1.0))
         } catch (_: Exception) {
             Pair(0.0, 0.0)
         }
@@ -76,10 +74,8 @@ object NewsSentimentEngine {
             conn.requestMethod = "GET"
             conn.connectTimeout = 6000
             conn.readTimeout = 6000
-            conn.setRequestProperty("User-Agent", "LiqRadarPro/32")
-            if (conn.responseCode == 200) {
-                conn.inputStream.bufferedReader().use { it.readText() }
-            } else null
+            conn.setRequestProperty("User-Agent", "LiqRadarPro/33")
+            if (conn.responseCode == 200) conn.inputStream.bufferedReader().use { it.readText() } else null
         } catch (_: Exception) {
             null
         }
